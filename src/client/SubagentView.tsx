@@ -391,6 +391,7 @@ export function SubagentView(props: {
         currentSessionId: sessionId,
         live,
         metrics,
+        projections: list.projectionsBySession,
         runs,
         teamMembers,
         teamTasks: team?.tasks ?? [],
@@ -401,8 +402,9 @@ export function SubagentView(props: {
         foldedIds,
         expandedGroups,
       })),
-    [byId, catalogs, rootId, sessionId, live, metrics, runs, teamMembers, team, folded,
-      autoFoldSettled, autoFoldBranches, autoFoldIdle, foldedIds, expandedGroups],
+    [byId, catalogs, rootId, sessionId, live, metrics, list.projectionsBySession,
+      runs, teamMembers, team, folded, autoFoldSettled, autoFoldBranches, autoFoldIdle,
+      foldedIds, expandedGroups],
   )
 
   /**
