@@ -508,6 +508,7 @@ export function GitLens(props: GitLensProps) {
   }, [commitMsg, changesOpen, visible])
   /** One footer status channel for generation and Git mutations. */
   const [actionFeedback, setActionFeedback] = useState<GitActionFeedback | null>(null)
+  const announceFeedbackMessage = actionFeedback?.details !== undefined || actionFeedback?.kind !== undefined
   /** The lens-level error banner (refresh / branch switch / history paging). */
   const [viewError, setViewError] = useState<string | null>(null)
 
@@ -1294,9 +1295,11 @@ export function GitLens(props: GitLensProps) {
       {/* A sibling of the scroller: usable even with both sections folded. */}
       {isRepo && <div className={css.gitFooter} data-git-footer>
         {actionFeedback !== null && <Notice kind={actionFeedback.kind ?? 'error'} tone="inline"
-          role="presentation" className={css.actionFeedback}>
+          role={announceFeedbackMessage ? 'presentation' : undefined} className={css.actionFeedback}>
           <div className={css.actionFeedbackText}>
-            <div role={actionFeedback.kind === undefined ? 'alert' : 'status'}>{actionFeedback.message}</div>
+            {announceFeedbackMessage
+              ? <div role={actionFeedback.kind === undefined ? 'alert' : 'status'}>{actionFeedback.message}</div>
+              : actionFeedback.message}
             {actionFeedback.details !== undefined && <details className={css.actionDetails}>
               <summary>{t('gitErrorDetails')}</summary>
               <pre tabIndex={0}>{actionFeedback.details}</pre>

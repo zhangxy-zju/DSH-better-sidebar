@@ -121,7 +121,8 @@ function rowGeometryProblems(page: Page, expected: SelectedRow | null): Promise<
  *  the expand control is gone once the sidebar is open). */
 async function openGitPage(page: Page): Promise<void> {
   await expect(page.locator('[data-dsh-better-sidebar]')).toBeAttached({ timeout: 90_000 })
-  await dismissOnboarding(page)
+  // On a fresh profile the Get started dialog can appear after the welcome card closes.
+  await dismissOnboarding(page).catch(() => dismissOnboarding(page))
   await sendFirstMessage(page)
   await page.locator('[data-sidebar-right-expand]').first().click()
   await page.locator('[data-sidebar-right-guide-entry="git"]').click()

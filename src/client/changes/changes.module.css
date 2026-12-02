@@ -196,8 +196,8 @@
   gap: 6px;
   white-space: normal;
   max-block-size: 12rem;
-  /* Leave room for the branch controls and at least one change row. */
-  max-block-size: min(12rem, max(24px, calc(100cqh - 56px)));
+  /* Reserve 28px for the list, 28px for branch controls, and the footer border. */
+  max-block-size: min(12rem, max(24px, calc(100cqh - 57px)));
   overflow: auto;
 }
 .actionFeedbackText { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
