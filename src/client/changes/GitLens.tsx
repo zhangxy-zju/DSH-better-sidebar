@@ -425,6 +425,8 @@ export interface GitLensProps {
 
 export function GitLens(props: GitLensProps) {
   const { scope, onOpenFile, onPreview, selectedRef, visible, active = visible, ctx } = props
+  const clearGitPreview = useRef(props.onClearPreview)
+  useLayoutEffect(() => { clearGitPreview.current = props.onClearPreview }, [props.onClearPreview])
 
   const service = ctx?.get('betterSidebar')
   /** The file row's artwork: a registered icon wins, else the host's own
@@ -641,6 +643,7 @@ export function GitLens(props: GitLensProps) {
     setConfirm(null)
     setMoreMenu(null)
     setBranchOpen(false)
+    clearGitPreview.current?.()
   }
 
   /** Load the branch choices of one checkout; its history is the commit
@@ -944,7 +947,10 @@ export function GitLens(props: GitLensProps) {
     try {
       await api.gitCheckout(gitScopeNow(), branch, selectedWorktree)
       invalidateGitStatus(scope.sessionId)
-      if (generation === scopeGen.current) await refresh(false)
+      if (generation === scopeGen.current) {
+        clearGitPreview.current?.()
+        await refresh(false)
+      }
     } catch (reason) {
       if (generation === scopeGen.current) setViewError(`${t('checkoutError')}: ${errorMessage(reason)}`)
     } finally {
@@ -1282,6 +1288,11 @@ export function GitLens(props: GitLensProps) {
               worktree={selectedWorktree}
               visible={visible && active && graphOpen}
               refreshTick={graphRefresh}
+              upstreamReady={snapshot !== null}
+              currentBranch={snapshot?.branch}
+              upstream={snapshot?.upstream !== undefined && snapshot.ahead !== undefined && snapshot.behind !== undefined
+                ? { name: snapshot.upstream, ahead: snapshot.ahead, behind: snapshot.behind }
+                : undefined}
               selectedRef={selectedRef}
               onPreview={props.onGraphPreview ?? onPreview}
               onClearPreview={() => { props.onClearPreview?.() }}

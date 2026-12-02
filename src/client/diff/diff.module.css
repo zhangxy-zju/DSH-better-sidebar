@@ -56,6 +56,21 @@
 .foldRow[data-expandable='true'] .foldMarker { color: var(--dsw-alias-label-secondary); }
 .foldRow[data-expandable='true'] .foldMarker::before { content: '›'; color: var(--dsw-alias-label-tertiary); transition: transform var(--ds-transition-duration-slow) var(--ds-ease-in-out); }
 
+/* Actions only appear on a worktree hunk that can update the Git index. */
+.hunkTools { display: flex; justify-content: flex-end; padding: 2px 10px; }
+.hunkAction {
+  min-height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--dsw-alias-border-l1);
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxxs-11);
+  cursor: pointer;
+}
+.hunkAction:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.hunkAction:disabled { opacity: 0.5; cursor: default; }
+
 /* The huge-file overflow reveal under a capped hunk. */
 .expand { display: block; width: calc(100% - 20px); margin: 4px 10px; padding: 4px; border: 1px solid var(--dsw-alias-border-l1); border-radius: 6px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; cursor: pointer; }
 .expand:hover { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
@@ -76,7 +91,7 @@
 .statDel { color: var(--dsw-alias-state-error-primary); }
 
 /* Keyboard focus rings match the shared sidebar convention. */
-.row:focus-visible, .foldRow:focus-visible, .file:focus-visible, .expand:focus-visible {
+.row:focus-visible, .foldRow:focus-visible, .file:focus-visible, .expand:focus-visible, .hunkAction:focus-visible {
   outline: 2px solid var(--dsw-alias-interactive-bg-hover-accent);
   outline-offset: -1px;
 }

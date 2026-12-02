@@ -114,6 +114,12 @@ function diffBlockEntries(segments: readonly DiffSegment[], lang: string | undef
   return entries
 }
 
+export interface DiffHunkAction {
+  label: string
+  busy: boolean
+  apply(index: number, keyboard: boolean): void
+}
+
 export interface DiffRowsProps {
   /** Precomputed segments (hunks and folds) for one file's diff. */
   segments: readonly DiffSegment[]
@@ -123,10 +129,11 @@ export interface DiffRowsProps {
    *  sliced by the fold's line ranges). Absent folds without `rows` — git's
    *  unemitted gaps without a resolver — stay non-expandable markers. */
   resolveFold?: (segment: FoldSegment) => Promise<readonly DiffRow[]>
+  hunkAction?: DiffHunkAction
 }
 
 /** One file's diff rows: fold chips between hunks, highlighted code rows. */
-export function DiffRows({ segments, lang, resolveFold }: DiffRowsProps) {
+export function DiffRows({ segments, lang, resolveFold, hunkAction }: DiffRowsProps) {
   // Long diff lines fold to one ellipsized row; the set holds expanded row keys.
   const [expandedLines, setExpandedLines] = useState<ReadonlySet<string>>(new Set())
   // Hunk-fold segments expanded by index; default collapsed.
@@ -218,13 +225,22 @@ export function DiffRows({ segments, lang, resolveFold }: DiffRowsProps) {
   }
 
   let renderedRows = 0
+  let hunkIndex = 0
   const renderSegment = (segment: DiffSegment, segIndex: number): ReactNode => {
     if (segment.kind === 'hunk') {
+      // Each unified hunk is one segment. Context folds have no patch ordinal.
+      const indexInPatch = hunkIndex++
       const capped = !expandedAll && renderedRows + segment.rows.length > MAX_ROWS
       const rows = capped ? segment.rows.slice(0, Math.max(MAX_ROWS - renderedRows, 0)) : segment.rows
       renderedRows += rows.length
       return (
         <div key={`hunk-${String(segIndex)}`}>
+          {hunkAction !== undefined && !capped && rows.length > 0 && (
+            <div className={css.hunkTools}>
+              <button type="button" className={css.hunkAction} disabled={hunkAction.busy}
+                onClick={event => { hunkAction.apply(indexInPatch, event.detail === 0) }}>{hunkAction.label}</button>
+            </div>
+          )}
           {rows.map((row, index) => renderDiffRow(row, `${segIndex}-${String(index)}`))}
         </div>
       )

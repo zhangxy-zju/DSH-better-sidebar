@@ -15,6 +15,10 @@ const flush = async () => { await act(async () => { await Promise.resolve() }) }
 function button(container: HTMLElement, text: string): HTMLButtonElement {
   return [...container.querySelectorAll('button')].find(node => node.textContent === text)!
 }
+const tracking = { name: 'mirror/release', ahead: 2, behind: 3 }
+const chooseMode = async (container: HTMLElement, label: string): Promise<void> => {
+  await act(async () => { button(container, label).click() })
+}
 /** jsdom ships no IntersectionObserver, so the sentinel effect is inert there;
  *  these tests install a fake one on globalThis and restore the saved value. */
 interface FakeObserver {
@@ -162,6 +166,165 @@ describe('read-only graph', () => {
   })
 })
 
+describe('read-only upstream previews', () => {
+  it('waits for status, then distinguishes a missing upstream from zero exclusive commits', async () => {
+    vi.spyOn(api, 'gitGraph').mockResolvedValue(page())
+    const history = vi.spyOn(api, 'gitHistory').mockResolvedValue({ ...page(), entries: [] })
+    const mounted = renderRoot(createElement(GitGraphSection, defaults))
+    try {
+      await flush()
+      await chooseMode(mounted.container, t('graphIncoming'))
+      expect(history).not.toHaveBeenCalled()
+      expect(mounted.container.textContent).toContain(t('loading'))
+      expect(mounted.container.textContent).not.toContain(t('gitNoUpstream'))
+      expect(mounted.container.querySelector('[data-graph-commit]')).toBeNull()
+
+      mounted.rerender(createElement(GitGraphSection, { ...defaults, upstreamReady: true }))
+      await flush()
+      expect(history).not.toHaveBeenCalled()
+      expect(mounted.container.textContent).toContain(t('gitNoUpstream'))
+      expect(mounted.container.textContent).not.toContain(t('loading'))
+
+      mounted.rerender(createElement(GitGraphSection, { ...defaults, upstream: { ...tracking, ahead: 0, behind: 0 } }))
+      await flush()
+      expect(history.mock.calls[0]![1]).toEqual({ direction: 'incoming', count: 50, cursor: undefined })
+      expect(mounted.container.textContent).toContain(t('graphIncomingEmpty'))
+      expect(mounted.container.textContent).not.toContain(t('gitNoUpstream'))
+      await chooseMode(mounted.container, `${t('graphOutgoing')} (0)`)
+      expect(history.mock.calls[1]![1]).toEqual({ direction: 'outgoing', count: 50, cursor: undefined })
+      expect(mounted.container.textContent).toContain(t('graphOutgoingEmpty'))
+    } finally { mounted.unmount() }
+  })
+
+  it('pages directional results and opens the existing read-only commit preview', async () => {
+    const graph = vi.spyOn(api, 'gitGraph').mockResolvedValue(page('branch'))
+    const history = vi.spyOn(api, 'gitHistory').mockResolvedValueOnce(page('incoming-first', true)).mockResolvedValue(page('incoming-next'))
+    const preview = vi.fn(), details = vi.fn(), menu = vi.fn()
+    const props = { ...defaults, upstream: tracking, onPreview: preview, onContextMenu: menu, onDetailsChange: details }
+    const mounted = renderRoot(createElement(GitGraphSection, props))
+    try {
+      await flush()
+      await act(async () => {
+        const select = mounted.container.querySelector('select')!
+        select.value = 'refs/heads/topic'
+        select.dispatchEvent(new Event('change', { bubbles: true }))
+      })
+      await chooseMode(mounted.container, `${t('graphIncoming')} (3)`)
+      expect(button(mounted.container, `${t('graphIncoming')} (3)`).getAttribute('aria-pressed')).toBe('true')
+      expect(mounted.container.textContent).toContain(tracking.name)
+      await chooseMode(mounted.container, t('graphLoadMore'))
+      expect(history.mock.calls.map(([, options, worktree]) => [options, worktree])).toEqual([
+        [{ direction: 'incoming', count: 50, cursor: undefined }, '/linked'],
+        [{ direction: 'incoming', count: 50, cursor: 'opaque' }, '/linked'],
+      ])
+      expect(mounted.container.querySelectorAll('[data-graph-commit]')).toHaveLength(2)
+      const row = mounted.container.querySelector<HTMLButtonElement>('[data-graph-commit="incoming-next"]')!
+      await act(async () => { row.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true })); row.click() })
+      expect(menu).not.toHaveBeenCalled()
+      expect(preview).toHaveBeenCalledWith(expect.objectContaining({ kind: 'commit', hashFull: 'incoming-next', repoRoot: '/repo', worktree: '/linked' }))
+      mounted.rerender(createElement(GitGraphSection, { ...props, selectedRef: preview.mock.calls[0]![0] }))
+      await flush()
+      expect(details).toHaveBeenLastCalledWith(expect.objectContaining({ entry: expect.objectContaining({ hashFull: 'incoming-next' }) }))
+      await chooseMode(mounted.container, t('history'))
+      expect(graph.mock.calls.at(-1)![1]).toMatchObject({ branch: 'refs/heads/topic', cursor: undefined })
+      expect(mounted.container.textContent).not.toContain('incoming-next')
+    } finally { mounted.unmount() }
+  })
+
+  it('aborts rapid switches and refreshes with a first page while an append is pending', async () => {
+    vi.spyOn(api, 'gitGraph').mockResolvedValue(page())
+    let finishIncoming!: (value: ReturnType<typeof page>) => void
+    let finishAppend!: (value: ReturnType<typeof page>) => void
+    let finishRefresh!: (value: ReturnType<typeof page>) => void
+    const history = vi.spyOn(api, 'gitHistory')
+      .mockImplementationOnce(() => new Promise(resolve => { finishIncoming = resolve }))
+      .mockResolvedValueOnce(page('outgoing-old', true))
+      .mockImplementationOnce(() => new Promise(resolve => { finishAppend = resolve }))
+      .mockImplementationOnce(() => new Promise(resolve => { finishRefresh = resolve }))
+    const io = installIntersectionObserver()
+    const props = { ...defaults, upstream: tracking }
+    const mounted = renderRoot(createElement(GitGraphSection, props))
+    try {
+      await chooseMode(mounted.container, `${t('graphIncoming')} (3)`)
+      await chooseMode(mounted.container, `${t('graphOutgoing')} (2)`)
+      expect(history.mock.calls[0]![3]!.aborted).toBe(true)
+      await intersect(io.observers[0]!)
+      expect(history.mock.calls[2]![1]?.cursor).toBe('opaque')
+
+      mounted.rerender(createElement(GitGraphSection, { ...props, refreshTick: 1 }))
+      expect(history.mock.calls[2]![3]!.aborted).toBe(true)
+      expect(history.mock.calls[3]![1]).toEqual({ direction: 'outgoing', count: 50, cursor: undefined })
+      expect(mounted.container.querySelector('[data-graph-commit]')).toBeNull()
+      await intersect(io.observers[0]!)
+      expect(history).toHaveBeenCalledTimes(4)
+      await act(async () => {
+        finishIncoming(page('late-incoming'))
+        finishAppend(page('late-append'))
+        finishRefresh(page('outgoing-fresh'))
+      })
+      expect([...mounted.container.querySelectorAll('[data-graph-commit]')].map(row => row.getAttribute('data-graph-commit'))).toEqual(['outgoing-fresh'])
+    } finally { mounted.unmount(); io.restore() }
+  })
+
+  it('uses the new checkout status and handles upstream loss reported by Git', async () => {
+    vi.spyOn(api, 'gitGraph').mockResolvedValue(page())
+    let finishOld!: (value: ReturnType<typeof page>) => void
+    const history = vi.spyOn(api, 'gitHistory')
+      .mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
+      .mockResolvedValueOnce({ ...page('new-checkout'), root: '/other' })
+      .mockRejectedValueOnce(new SidebarApiError('graph-no-upstream', 'gone'))
+    const mounted = renderRoot(createElement(GitGraphSection, { ...defaults, upstream: tracking, currentBranch: 'main' }))
+    try {
+      await chooseMode(mounted.container, `${t('graphIncoming')} (3)`)
+      const newTarget = { ...defaults, scope: { sessionId: 'one', cwd: '/repo', repoRoot: '/other' }, worktree: '/worktree-two' }
+      mounted.rerender(createElement(GitGraphSection, newTarget))
+      expect(history.mock.calls[0]![3]!.aborted).toBe(true)
+      expect(history).toHaveBeenCalledTimes(1)
+      expect(mounted.container.textContent).toContain(t('loading'))
+      const ready = { ...newTarget, upstream: tracking, currentBranch: 'main' }
+      mounted.rerender(createElement(GitGraphSection, ready)); await flush()
+      await act(async () => { finishOld(page('old-checkout')) })
+      expect(history.mock.calls[1]![0].repoRoot).toBe('/other')
+      expect(history.mock.calls[1]![2]).toBe('/worktree-two')
+      expect(mounted.container.textContent).toContain('new-checkout')
+      expect(mounted.container.textContent).not.toContain('old-checkout')
+      mounted.rerender(createElement(GitGraphSection, { ...ready, upstream: { ...tracking } })); await flush()
+      expect(history).toHaveBeenCalledTimes(2)
+      mounted.rerender(createElement(GitGraphSection, { ...ready, currentBranch: 'topic' })); await flush()
+      expect(history).toHaveBeenCalledTimes(3)
+      expect(mounted.container.textContent).toContain(t('gitNoUpstream'))
+      expect(mounted.container.textContent).not.toContain(t('graphLoadError'))
+      expect(mounted.container.querySelector('[data-graph-commit]')).toBeNull()
+    } finally { mounted.unmount() }
+  })
+
+  it('retries a stale directional cursor and preserves the ordinary linear fallback', async () => {
+    vi.spyOn(api, 'gitGraph').mockRejectedValue(new SidebarApiError('graph-limit', 'too many branches'))
+    const history = vi.spyOn(api, 'gitHistory')
+      .mockResolvedValueOnce(page('fallback'))
+      .mockResolvedValueOnce(page('incoming', true))
+      .mockRejectedValueOnce(new SidebarApiError('graph-stale', 'changed'))
+      .mockResolvedValueOnce(page('incoming-fresh'))
+      .mockResolvedValueOnce(page('fallback-again'))
+    const mounted = renderRoot(createElement(GitGraphSection, { ...defaults, upstream: tracking }))
+    try {
+      await flush()
+      expect(mounted.container.textContent).toContain(t('graphLinearFallback'))
+      await chooseMode(mounted.container, `${t('graphIncoming')} (3)`)
+      expect(mounted.container.textContent).not.toContain(t('graphLinearFallback'))
+      await chooseMode(mounted.container, t('graphLoadMore'))
+      expect(mounted.container.textContent).toContain(t('graphStale'))
+      expect(mounted.container.querySelector('[data-graph-commit]')).toBeNull()
+      await chooseMode(mounted.container, t('retry'))
+      expect(history.mock.calls[3]![1]).toMatchObject({ direction: 'incoming', cursor: undefined })
+      expect(mounted.container.textContent).toContain('subject incoming-fresh')
+      await chooseMode(mounted.container, t('history'))
+      expect(history.mock.calls[4]![1]).toEqual({ count: 50 })
+      expect(mounted.container.textContent).toContain('subject fallback-again')
+    } finally { mounted.unmount() }
+  })
+})
+
 /** The restyle deleted the `graphReadOnly` copy key (and the toolbar hint the
  *  select's tooltip used to carry) from every dictionary, so it can no longer
  *  be read back through `t()` — the two released wordings are pinned literally
@@ -189,7 +352,7 @@ const graphPage = (entries: GraphEntry[], branches: GraphPage['branches'] = []):
 const dialog = (): HTMLElement | null => document.body.querySelector<HTMLElement>('[role="dialog"]')
 
 describe('graph toolbar', () => {
-  it('carries ONLY the branch select — no hints, no legend, no extra actions', async () => {
+  it('carries the mode controls and branch select without hints or a legend', async () => {
     // The legend was removed outright: a colour says "a different line", not
     // "a unique branch" (lanes outlive the branches that opened them), so a
     // colour legend answers a question nobody should be asking — the ref
@@ -205,9 +368,11 @@ describe('graph toolbar', () => {
       expect(select).not.toBeNull()
       expect([...select.options].map(option => option.textContent)).toEqual([t('graphAllBranches'), 'topic'])
       const toolbar = select.parentElement!
-      // The select is the toolbar's ONLY interactive control — a re-added
-      // hint, legend trigger or action has to fail here.
-      expect([...toolbar.querySelectorAll('select, button, input, textarea, a[href], [role="button"]')]).toEqual([select])
+      const modeButtons = [...toolbar.querySelectorAll('button')]
+      expect(modeButtons.map(mode => [mode.textContent, mode.getAttribute('aria-pressed')])).toEqual([
+        [t('history'), 'true'], [t('graphIncoming'), 'false'], [t('graphOutgoing'), 'false'],
+      ])
+      expect([...toolbar.querySelectorAll('select, button, input, textarea, a[href], [role="button"]')]).toEqual([...modeButtons, select])
       for (const hint of REMOVED_READ_ONLY_HINTS) expect(mounted.container.textContent).not.toContain(hint)
       for (const wording of REMOVED_LEGEND) expect(mounted.container.textContent).not.toContain(wording)
       // The old select tooltip carried the removed read-only copy.
@@ -224,7 +389,7 @@ describe('graph toolbar', () => {
     try {
       await flush()
       expect(mounted.container.textContent).toContain(t('graphEmpty'))
-      expect(mounted.container.querySelector('button')).toBeNull()
+      expect(mounted.container.querySelector('[data-graph-scroll] button')).toBeNull()
     } finally { mounted.unmount() }
   })
 

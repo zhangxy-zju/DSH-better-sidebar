@@ -393,6 +393,15 @@ export interface RunGitOptions {
    * is fine, {@link parsePorcelainZ} already tolerates one.
    */
   maxNulFields?: number
+  /** Bytes piped to Git's stdin, if the command reads from it. */
+  input?: Buffer
+  /** Diff context overriding any inherited GIT_DIFF_OPTS. */
+  diffContext?: number
+}
+
+interface GitOutput {
+  stdout: string | Buffer
+  stderr: string
 }
 
 /**
@@ -481,8 +490,9 @@ function spawnGit(
   args: string[],
   timeoutMs: number,
   safe: readonly string[],
-  options: RunGitOptions = {},
-): Promise<string> {
+  options: RunGitOptions,
+  raw: boolean,
+): Promise<GitOutput> {
   const full = [
     '-C', cwd, '--no-pager', '-c', 'color.ui=false',
     // `core.quotePath=false`: emit paths verbatim instead of C-quoting them
@@ -497,27 +507,29 @@ function spawnGit(
   const maxBytes = options.maxBytes ?? GIT_OUTPUT_MAX_BYTES
   const maxNulFields = options.maxNulFields
   const launch = wslLaunch(cwd)
-  return new Promise<string>((resolvePromise, reject) => {
-    const child = launch === undefined
-      ? spawn('git', full, {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        env: { ...process.env, ...GIT_ENV },
-      })
-      : spawn('wsl.exe', ['-d', launch.distro, '--cd', launch.path, '-e', 'git', ...full.slice(2)], {
-        stdio: ['ignore', 'pipe', 'pipe'],
-        windowsHide: true,
-        // `wsl.exe` does not forward the caller's environment: only the names
-        // listed in WSLENV cross the boundary, and `LC_ALL`/`GIT_OPTIONAL_LOCKS`
-        // are load-bearing here (a C locale keeps a refused path parseable, and
-        // the read-only panel must not take write locks).
-        env: { ...process.env, ...GIT_ENV, WSLENV: 'LC_ALL:GIT_OPTIONAL_LOCKS' },
-      })
+  const env: NodeJS.ProcessEnv = { ...process.env, ...GIT_ENV }
+  if (options.diffContext !== undefined) env.GIT_DIFF_OPTS = `--unified=${options.diffContext}`
+  // wsl.exe only forwards the variables named in WSLENV.
+  if (launch !== undefined) {
+    env.WSLENV = options.diffContext === undefined
+      ? 'LC_ALL:GIT_OPTIONAL_LOCKS'
+      : 'LC_ALL:GIT_OPTIONAL_LOCKS:GIT_DIFF_OPTS'
+  }
+  return new Promise<GitOutput>((resolvePromise, reject) => {
+    const executable = launch === undefined ? 'git' : 'wsl.exe'
+    const argv = launch === undefined ? full : ['-d', launch.distro, '--cd', launch.path, '-e', 'git', ...full.slice(2)]
+    const child = spawn(executable, argv, {
+      stdio: [options.input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+      env,
+    })
+    const chunks: Buffer[] | undefined = raw ? [] : undefined
     let stdout = ''
+    let stderr = ''
     let outBytes = 0
     let outFields = 0
-    let stderr = ''
     let errBytes = 0
+    let inputError: Error | undefined
     // Set when the caller's row cap stopped production: the partial answer is
     // then the answer, and the killed child's non-zero exit must not be
     // reported as a git failure of its own.
@@ -534,15 +546,16 @@ function spawnGit(
     // EPIPE-terminates the orphaned grandchild that plain kill() leaves
     // feeding a dead accumulator on Windows.
     const killTree = (): void => {
-      try { child.stdout.destroy() } catch { /* already closed */ }
-      try { child.stderr.destroy() } catch { /* already closed */ }
+      try { child.stdin?.destroy() } catch { /* already closed */ }
+      try { child.stdout?.destroy() } catch { /* already closed */ }
+      try { child.stderr?.destroy() } catch { /* already closed */ }
       child.kill('SIGKILL')
     }
     const timer = setTimeout(() => {
       killTree()
       reject(new GitCommandError(`git ${args[0] ?? ''} timed out after ${timeoutMs}ms`, 'git-error', args.join(' ')))
     }, timeoutMs)
-    child.stdout.on('data', (chunk: Buffer) => {
+    child.stdout?.on('data', (chunk: Buffer) => {
       // The caller's row cap already decided the answer: ignore everything
       // that arrives afterwards. Without this guard the retained output kept
       // growing by whatever the killed child had already buffered into the
@@ -550,7 +563,6 @@ function spawnGit(
       // what the caller receives (CI: a 125 KB answer plus a fast child made
       // the capped call return all 2,500 rows).
       if (fieldCapped || byteCapped) return
-      stdout += chunk.toString('utf8')
       outBytes += chunk.length
       if (outBytes > maxBytes) {
         byteCapped = true
@@ -562,6 +574,8 @@ function spawnGit(
         ))
         return
       }
+      if (chunks === undefined) stdout += chunk.toString('utf8')
+      else chunks.push(chunk)
       if (maxNulFields !== undefined) {
         outFields += countNulFields(chunk)
         if (outFields >= maxNulFields) {
@@ -570,7 +584,7 @@ function spawnGit(
         }
       }
     })
-    child.stderr.on('data', (chunk: Buffer) => {
+    child.stderr?.on('data', (chunk: Buffer) => {
       if (byteCapped) return
       stderr += chunk.toString('utf8')
       errBytes += chunk.length
@@ -593,37 +607,56 @@ function spawnGit(
     })
     child.on('close', (code) => {
       clearTimeout(timer)
-      if (fieldCapped || code === 0) {
-        resolvePromise(stdout)
+      if (byteCapped) return
+      if (fieldCapped || (code === 0 && inputError === undefined)) {
+        resolvePromise({ stdout: chunks === undefined ? stdout : Buffer.concat(chunks, outBytes), stderr })
       } else {
-        reject(new GitCommandError(stderr.trim() || `git exited with ${String(code)}`, 'git-error', args.join(' ')))
+        const message = stderr.trim() || inputError?.message || `git exited with ${String(code)}`
+        reject(new GitCommandError(message, 'git-error', args.join(' ')))
       }
     })
+    if (options.input !== undefined && child.stdin != null) {
+      // Git may close its input early when it rejects the command. Keep its
+      // diagnostics and ownership retry available without an uncaught EPIPE.
+      child.stdin.on('error', (error) => { inputError = error })
+      child.stdin.end(options.input)
+    }
   })
 }
 
 /**
- * Run one git command; resolves with stdout, rejects with GitCommandError.
- *
- * A dubious-ownership refusal is retried ONCE with the refused repository
- * (plus the cwd, which is the answer when the message named no path) trusted
- * for that invocation only. Anything else — including a second refusal — is
- * reported as-is, so a repository git cannot be talked into reading still
- * surfaces its real error instead of a misleading "not a git repository".
+ * A dubious-ownership refusal is retried once with the named repository
+ * and the cwd trusted for that invocation only.
  */
-export function runGit(cwd: string, args: string[], timeoutMs = 30_000, options: RunGitOptions = {}): Promise<string> {
-  return spawnGit(cwd, args, timeoutMs, [], options).catch((error: unknown) => {
+function runGitCommand(cwd: string, args: string[], timeoutMs: number, options: RunGitOptions, raw: boolean): Promise<GitOutput> {
+  return spawnGit(cwd, args, timeoutMs, [], options, raw).catch((error: unknown) => {
     if (!(error instanceof GitCommandError) || !DUBIOUS_OWNERSHIP.test(error.message)) throw error
     const refused = refusedRepository(error.message)
     const trust = refused === undefined || refused === cwd ? [cwd] : [refused, cwd]
-    return spawnGit(cwd, args, timeoutMs, trust, options)
+    return spawnGit(cwd, args, timeoutMs, trust, options, raw)
   })
+}
+
+/** Run one git command with byte-preserving stdout and separate diagnostics. */
+export async function runGitRaw(
+  cwd: string,
+  args: string[],
+  timeoutMs = 30_000,
+  options: RunGitOptions = {},
+): Promise<{ stdout: Buffer; stderr: string }> {
+  const { stdout, stderr } = await runGitCommand(cwd, args, timeoutMs, options, true)
+  return { stdout: stdout as Buffer, stderr }
+}
+
+/** Run one git command; resolves with stdout, rejects with GitCommandError. */
+export async function runGit(cwd: string, args: string[], timeoutMs = 30_000, options: RunGitOptions = {}): Promise<string> {
+  return (await runGitCommand(cwd, args, timeoutMs, options, false)).stdout as string
 }
 
 /** 路径是用户给的字面文件名：不加这个全局选项，git 会把 `a[1].txt` 里的
  *  `[1]` 当 pathspec 通配符，连 `a1.txt` 一起丢弃/暂存（改动不可恢复）。
  *  选项必须前置在子命令前才是 git 全局选项。 */
-function literalPathspec(path: string | readonly string[] | undefined): string[] {
+export function literalPathspec(path: string | readonly string[] | undefined): string[] {
   return path === undefined ? [] : ['--literal-pathspecs']
 }
 

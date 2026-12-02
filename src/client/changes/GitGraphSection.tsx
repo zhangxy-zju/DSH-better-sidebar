@@ -1,16 +1,13 @@
 /**
- * The Git lens's commit-graph area: read-only history, lazily paged, never
- * checking anything out. No status subscription and no timer — the section
- * unfolds, becomes visible, changes branch or takes a refresh tick, and those
- * are the only request triggers.
- *
- * Mounted by {@link GitLens} on the repo/worktree target the lens has already
- * selected; it owns its own bounded page (`git.graph`) and reports the
- * selected commit upward for the tab's bottom pane (`details` tab). */
+ * The Git lens's commit-graph area: lazily paged branch history and read-only
+ * previews of commits exclusive to either side of the configured upstream.
+ * The lens supplies the checkout and status. A selected commit opens in the
+ * tab's existing details and files panes. */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import {
   Button, IconBranchOutlineRegular, IconCheckOutlineRegular, IconGlobeOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives'
+import type { GitHistoryOptions } from '../../git-graph.ts'
 import { api, SidebarApiError, type SessionScope } from '../api.ts'
 import type { SidebarDiffRef } from '../state.ts'
 import { relativeTime, t } from '../locales.ts'
@@ -25,6 +22,16 @@ type GraphPage = Awaited<ReturnType<typeof api.gitGraph>>
 /** One commit row of the graph page. */
 export type GraphEntry = GraphPage['entries'][number]
 type Branch = GraphPage['branches'][number]
+type Direction = NonNullable<GitHistoryOptions['direction']>
+const DIRECTIONS = ['incoming', 'outgoing'] as const
+const EMPTY_BRANCHES: Branch[] = []
+
+interface GraphLoad {
+  key: string
+  page: GraphPage | null
+  busy: boolean
+  failure?: { code?: string; message: string; append: boolean }
+}
 
 /** The selected graph commit plus the render context only the lens owns: the
  *  remote ref names that tone the details card's ref pills, and the palette
@@ -40,6 +47,11 @@ export interface GitGraphSectionProps {
   worktree?: string
   visible: boolean
   refreshTick?: number
+  upstream?: { name: string; ahead: number; behind: number }
+  /** Distinguishes pending status from a status that has no comparable upstream. */
+  upstreamReady?: boolean
+  /** Invalidate a directional page on checkout even when the counts match. */
+  currentBranch?: string
   onPreview: (ref: SidebarDiffRef) => void
   selectedRef: SidebarDiffRef | null
   onClearPreview?: () => void
@@ -136,27 +148,41 @@ export function RefPill({ pill, slot }: { pill: RefPillModel; slot?: number }) {
   </span>
 }
 
-export function GitGraphSection({ scope, worktree, visible, refreshTick = 0, onPreview, selectedRef, onClearPreview, onDetailsChange, onContextMenu }: GitGraphSectionProps) {
-  const [branch, setBranch] = useState('')
-  const [page, setPage] = useState<GraphPage | null>(null)
-  const [branches, setBranches] = useState<GraphPage['branches']>([])
-  const [linearFallback, setLinearFallback] = useState(false)
+export function GitGraphSection({
+  scope, worktree, visible, refreshTick = 0, upstream, upstreamReady = upstream !== undefined, currentBranch,
+  onPreview, selectedRef, onClearPreview, onDetailsChange, onContextMenu,
+}: GitGraphSectionProps) {
+  const { sessionId, cwd, repoRoot } = scope
+  const target = JSON.stringify([sessionId, cwd, repoRoot, worktree])
+  const [direction, setDirection] = useState<Direction>()
+  const [filter, setFilter] = useState({ target, branch: '' })
+  if (filter.target !== target) setFilter({ target, branch: '' })
+  const branch = direction === undefined && filter.target === target ? filter.branch : ''
+  const [inventory, setInventory] = useState<{ target: string; branches: Branch[]; fallback: boolean }>()
+  const branches = inventory?.target === target ? inventory.branches : EMPTY_BRANCHES
+  const linearFallback = direction === undefined && inventory?.target === target && inventory.fallback
+  const waitingForStatus = direction !== undefined && !upstreamReady
+  const statusMissingUpstream = direction !== undefined && upstreamReady && upstream === undefined
+  const canLoad = !waitingForStatus && !statusMissingUpstream
+  const [retry, setRetry] = useState(0)
+  // Scope rows and cursors to the exact view before effects run. The status
+  // fields matter only for directional history and have stable scalar values.
+  const upstreamStatus = direction === undefined ? null : [upstreamReady, currentBranch, upstream?.name, upstream?.ahead, upstream?.behind]
+  const key = JSON.stringify([target, branch, direction, upstreamStatus, refreshTick, retry])
+  const [load, setLoad] = useState<GraphLoad>()
+  const current = load?.key === key ? load : undefined
+  const page = current?.page ?? null
+  const failure = current?.failure
+  const stale = failure?.code === 'graph-stale'
+  const noUpstream = statusMissingUpstream || failure?.code === 'graph-no-upstream'
+  const loading = visible && (waitingForStatus || (canLoad && (current?.busy ?? true)))
   const selectionRef = useRef(selectedRef)
   selectionRef.current = selectedRef
   const clearPreviewRef = useRef(onClearPreview)
   clearPreviewRef.current = onClearPreview
-  const [loading, setLoading] = useState(false)
-  const [error, setError] = useState<string | null>(null)
-  const [stale, setStale] = useState(false)
-  const [retry, setRetry] = useState(0)
-  const generation = useRef(0)
   const active = useRef<AbortController | null>(null)
-  const pageRef = useRef<GraphPage | null>(null)
-  const failedAppend = useRef(false)
-  /** One append in flight at a time: the end sentinel can re-intersect while a
-   *  page is still arriving, and two appends over one cursor would ask for the
-   *  same rows twice. */
-  const appending = useRef(false)
+  // An observer may deliver again before React commits the appended rows.
+  const latestPage = useRef<GraphPage | null>(null)
   const scrollRef = useRef<HTMLDivElement | null>(null)
   const sentinelRef = useRef<HTMLDivElement | null>(null)
   /**
@@ -206,103 +232,100 @@ export function GitGraphSection({ scope, worktree, visible, refreshTick = 0, onP
    *  leaving the row closes it (Escape / off-screen are AnchoredPopover's). */
   const hoverTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const [hover, setHover] = useState<{ entry: GraphEntry; anchor: HTMLElement; slot: number } | null>(null)
-  const cancelHover = (): void => {
+  const cancelHover = useCallback((): void => {
     if (hoverTimer.current !== null) { clearTimeout(hoverTimer.current); hoverTimer.current = null }
     setHover(null)
-  }
-  useEffect(() => cancelHover, [])
-  const request = async (append: boolean): Promise<void> => {
-    if (!visible) return
-    if (append && appending.current) return
-    if (append) appending.current = true
-    active.current?.abort()
+  }, [])
+  useEffect(() => cancelHover, [cancelHover])
+  useLayoutEffect(() => {
+    cancelHover()
+    if (scrollRef.current !== null) scrollRef.current.scrollTop = 0
+    syncWindow()
+  }, [cancelHover, key, syncWindow, visible])
+
+  const clearMissingPreview = useCallback((entries: readonly GraphEntry[], root = repoRoot): void => {
+    const selection = selectionRef.current
+    if (selection?.kind !== 'commit' || selection.worktree !== worktree) return
+    if (root !== undefined && (selection.repoRoot ?? '') !== root) return
+    if (!entries.some(entry => entry.hashFull === selection.hashFull)) clearPreviewRef.current?.()
+  }, [repoRoot, worktree])
+  useLayoutEffect(() => {
+    if (visible && statusMissingUpstream) clearMissingPreview([])
+  }, [clearMissingPreview, statusMissingUpstream, visible])
+
+  const request = useCallback(async (previous: GraphPage | null = null, fallback = false): Promise<void> => {
+    // A first page and an append both reserve the only request slot.
+    if (!visible || !canLoad || active.current !== null) return
+    if (previous !== null && previous !== latestPage.current) return
     const controller = new AbortController()
+    const { signal } = controller
     active.current = controller
-    const gen = ++generation.current
-    const previous = pageRef.current
-    setLoading(true)
-    setError(null)
-    setStale(false)
+    const requestScope = { sessionId, cwd, repoRoot }
+    const cursor = previous?.nextCursor
+    setLoad({ key, page: previous, busy: true })
     try {
       let result: GraphPage
-      let fallback = linearFallback
-      if (append && linearFallback) {
-        const history = await api.gitHistory(scope, { count: 50, cursor: previous?.nextCursor }, worktree, controller.signal)
+      if (direction !== undefined || fallback) {
+        const history = await api.gitHistory(requestScope, { direction, count: 50, cursor }, worktree, signal)
         result = { ...history, branches: [] }
       } else {
         try {
-          result = await api.gitGraph(scope, {
-            branch: branch || undefined, count: 50,
-            cursor: append ? previous?.nextCursor : undefined,
-          }, worktree, controller.signal)
-          fallback = false
+          result = await api.gitGraph(requestScope, { branch: branch || undefined, count: 50, cursor }, worktree, signal)
         } catch (reason) {
-          if (append || !(reason instanceof SidebarApiError) || reason.code !== 'graph-limit') throw reason
-          const history = await api.gitHistory(scope, { count: 50 }, worktree, controller.signal)
+          if (signal.aborted || previous !== null || !(reason instanceof SidebarApiError) || reason.code !== 'graph-limit') throw reason
+          const history = await api.gitHistory(requestScope, { count: 50 }, worktree, signal)
           result = { ...history, branches: [] }
           fallback = true
         }
       }
-      if (controller.signal.aborted || gen !== generation.current) return
-      if (!append) setLinearFallback(fallback)
-      const next = append && previous ? {
-        ...result,
-        entries: [...previous.entries, ...result.entries.filter(entry => !previous.entries.some(old => old.hashFull === entry.hashFull))],
-      } : result
-      pageRef.current = next
-      setPage(next)
-      setBranches(next.branches)
-      const selection = selectionRef.current
-      if (!append && selection?.kind === 'commit'
-        && selection.worktree === worktree
-        && (selection.repoRoot ?? '') === (scope.repoRoot ?? next.root ?? '')
-        && !next.entries.some(entry => entry.hashFull === selection.hashFull)) {
-        clearPreviewRef.current?.()
+      if (signal.aborted) return
+      if (direction === undefined) setInventory({ target, branches: result.branches, fallback })
+      if (previous !== null) {
+        const seen = new Set(previous.entries.map(entry => entry.hashFull))
+        result = { ...result, entries: [...previous.entries, ...result.entries.filter(entry => !seen.has(entry.hashFull))] }
+      } else {
+        clearMissingPreview(result.entries, repoRoot ?? result.root)
       }
+      latestPage.current = result
+      setLoad({ key, page: result, busy: false })
     } catch (reason) {
-      if (controller.signal.aborted || gen !== generation.current) return
-      failedAppend.current = append
-      setStale(reason instanceof SidebarApiError && reason.code === 'graph-stale')
-      setError(reason instanceof Error ? reason.message : String(reason))
+      if (signal.aborted) return
+      const code = reason instanceof SidebarApiError ? reason.code : undefined
+      const discard = code === 'graph-stale' || code === 'graph-no-upstream'
+      if (discard && direction !== undefined) clearMissingPreview([], repoRoot ?? previous?.root)
+      const retained = discard ? null : previous
+      latestPage.current = retained
+      setLoad({ key, page: retained, busy: false, failure: {
+        code, message: reason instanceof Error ? reason.message : String(reason), append: previous !== null,
+      } })
     } finally {
-      if (!controller.signal.aborted && gen === generation.current) {
-        setLoading(false)
-        appending.current = false
-      }
+      if (active.current === controller) active.current = null
     }
-  }
-  useEffect(() => {
-    // Clear history on real target/filter changes, never show another repo's rows.
-    pageRef.current = null
-    setPage(null)
-    setBranch('')
-    setBranches([])
-    setLinearFallback(false)
-  }, [scope.sessionId, scope.cwd, scope.repoRoot, worktree])
-  useEffect(() => {
-    if (visible) void request(false)
-    return () => { generation.current += 1; active.current?.abort() }
-    // Scope identity is deliberately excluded: its scalar fields are the key.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [visible, scope.sessionId, scope.cwd, scope.repoRoot, worktree, branch, refreshTick, retry])
+  }, [branch, canLoad, clearMissingPreview, cwd, direction, key, repoRoot, sessionId, target, visible, worktree])
+  useLayoutEffect(() => {
+    void request()
+    return () => {
+      active.current?.abort()
+      active.current = null
+      latestPage.current = null
+    }
+  }, [request])
 
-  /** Infinite scroll: the next page is requested as soon as the end sentinel
-   *  scrolls into view. The button below the rows stays as the fallback path
-   *  (and the only path where IntersectionObserver is unavailable). */
-  const requestRef = useRef(request)
-  requestRef.current = request
-  useEffect(() => {
+  const loadMore = useCallback((): void => {
+    if (page?.nextCursor) void request(page, linearFallback)
+  }, [linearFallback, page, request])
+  /** Re-arm after each page; a disconnected observer can still deliver a callback. */
+  useLayoutEffect(() => {
     const node = sentinelRef.current
-    if (node === null || !visible || !(page?.hasMore ?? false) || stale) return
+    if (node === null || !visible || !page?.hasMore || loading || failure !== undefined) return
     if (typeof IntersectionObserver !== 'function') return
+    let connected = true
     const observer = new IntersectionObserver((entries) => {
-      if (entries.some(entry => entry.isIntersecting)) void requestRef.current(true)
+      if (connected && entries.some(entry => entry.isIntersecting)) loadMore()
     }, { root: scrollRef.current ?? undefined, rootMargin: '200px' })
     observer.observe(node)
-    return () => { observer.disconnect() }
-    // entries.length re-arms the observer after each appended page so a list
-    // still shorter than the viewport keeps filling; appending guards the race.
-  }, [visible, page?.hasMore, page?.entries.length, page?.nextCursor, stale])
+    return () => { connected = false; observer.disconnect() }
+  }, [failure, loading, loadMore, page?.hasMore, visible])
 
   const rows = useMemo(() => layoutGraph(page?.entries ?? []), [page?.entries])
   const width = Math.max(28, ...rows.map(row => laneX(row.laneCount) + 2))
@@ -338,25 +361,40 @@ export function GitGraphSection({ scope, worktree, visible, refreshTick = 0, onP
     worktree, repoRoot: scope.repoRoot ?? page?.root,
   })
   const chooseBranch = (value: string): void => {
-    onClearPreview?.()
+    if (value === branch) return
     active.current?.abort()
-    generation.current += 1
-    cancelHover()
-    setBranch(value)
-    pageRef.current = null
-    setPage(null)
+    onClearPreview?.()
+    setFilter({ target, branch: value })
   }
+  const chooseDirection = (value?: Direction): void => {
+    if (value === direction) return
+    active.current?.abort()
+    clearMissingPreview([], repoRoot ?? page?.root)
+    setDirection(value)
+  }
+  const emptyLabel = direction === 'incoming' ? 'graphIncomingEmpty' : direction === 'outgoing' ? 'graphOutgoingEmpty' : 'graphEmpty'
 
   return <section className={css.root} aria-label={t('gitGraph')} data-git-graph
     data-graph-count={page?.entries.length ?? 0}>
     <div className={css.toolbar}>
+      <div className={css.modes} role="group" aria-label={t('history')}>
+        <Button size="sm" variant={direction === undefined ? 'primary' : 'outline'} aria-pressed={direction === undefined}
+          onClick={() => { chooseDirection() }}>{t('history')}</Button>
+        {DIRECTIONS.map(mode => <Button key={mode} size="sm" variant={direction === mode ? 'primary' : 'outline'}
+          aria-pressed={direction === mode} onClick={() => { chooseDirection(mode) }}>
+          {t(mode === 'incoming' ? 'graphIncoming' : 'graphOutgoing')}
+          {upstreamReady && upstream !== undefined && !noUpstream && ` (${mode === 'incoming' ? upstream.behind : upstream.ahead})`}
+        </Button>)}
+      </div>
       {linearFallback && <div role="status">{t('graphLinearFallback')}</div>}
-      {!linearFallback && <select className={css.select} aria-label={t('graphBranchFilter')}
+      {direction === undefined && !linearFallback && <select className={css.select} aria-label={t('graphBranchFilter')}
         value={branch} onChange={event => { chooseBranch(event.target.value) }}>
         <option value="">{t('graphAllBranches')}</option>
         {branches.map(item => <option key={item.ref} value={item.ref}>{item.name}</option>)}
         {branch && !branches.some(item => item.ref === branch) && <option value={branch}>{branch}</option>}
       </select>}
+      {direction !== undefined && upstreamReady && upstream !== undefined && !noUpstream &&
+        <span className={css.upstream} title={upstream.name}>{upstream.name}</span>}
     </div>
     <div className={css.scroll} aria-busy={loading} ref={scrollRef} data-graph-scroll
       onScroll={() => {
@@ -364,12 +402,13 @@ export function GitGraphSection({ scope, worktree, visible, refreshTick = 0, onP
         if (hover !== null || hoverTimer.current !== null) cancelHover()
         scrollBatcher.schedule(syncWindow)
       }}>
-      {error !== null && <div className={css.notice} role="alert">
-        <Notice kind="warn">{stale ? t('graphStale') : t('graphLoadError')}{!stale && `: ${error}`}</Notice>
-        <Button onClick={() => { if (stale || !failedAppend.current) setRetry(value => value + 1); else void request(true) }}>{t('retry')}</Button>
+      {failure !== undefined && !noUpstream && <div className={css.notice} role="alert">
+        <Notice kind="warn">{stale ? t('graphStale') : t('graphLoadError')}{!stale && `: ${failure.message}`}</Notice>
+        <Button onClick={() => { if (stale || !failure.append) setRetry(value => value + 1); else loadMore() }}>{t('retry')}</Button>
       </div>}
       {loading && <div className={css.notice} role="status">{t('loading')}</div>}
-      {!loading && !error && page !== null && page.entries.length === 0 && <div className={css.notice}>{t(page.isRepo ? 'graphEmpty' : 'notRepo')}</div>}
+      {noUpstream && <div className={css.notice} role="status">{t('gitNoUpstream')}</div>}
+      {!loading && failure === undefined && page !== null && page.entries.length === 0 && <div className={css.notice}>{t(page.isRepo ? emptyLabel : 'notRepo')}</div>}
       {range.top > 0 && <div aria-hidden="true" data-graph-spacer="top" style={{ height: range.top }} />}
       {page?.entries.slice(range.start, range.end).map((entry, offset) => {
         const index = range.start + offset
@@ -384,7 +423,7 @@ export function GitGraphSection({ scope, worktree, visible, refreshTick = 0, onP
           }}
           onMouseLeave={cancelHover}
           onClick={() => { cancelHover(); select(entry) }}
-          onContextMenu={onContextMenu === undefined ? undefined : (event) => { onContextMenu(event, entry) }}>
+          onContextMenu={direction === undefined && onContextMenu !== undefined ? (event) => { onContextMenu(event, entry) } : undefined}>
           {!linearFallback && <svg width={width} height={ROW_HEIGHT} viewBox={`0 0 ${width} ${ROW_HEIGHT}`} preserveAspectRatio="none" className={css.graph} aria-hidden="true">
             {row.segments.map((edge, i) => <path key={i} data-color={colorSlot(edge.colorIndex)}
               d={edgePath(edge, laneX, ROW_HEIGHT)} />)}
@@ -397,8 +436,8 @@ export function GitGraphSection({ scope, worktree, visible, refreshTick = 0, onP
         </button>
       })}
       {range.bottom > 0 && <div aria-hidden="true" data-graph-spacer="bottom" style={{ height: range.bottom }} />}
-      {page?.hasMore && !stale && <div className={css.notice} ref={sentinelRef} data-graph-sentinel>
-        <Button disabled={loading} onClick={() => { void request(true) }}>{t('graphLoadMore')}</Button>
+      {page?.hasMore && failure === undefined && <div className={css.notice} ref={sentinelRef} data-graph-sentinel>
+        <Button disabled={loading} onClick={loadMore}>{t('graphLoadMore')}</Button>
       </div>}
     </div>
     {/* The middle information rung: more than the one-line row (author, both

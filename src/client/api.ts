@@ -29,7 +29,7 @@ import type {
   SidebarUpdateTeamTaskRequest,
 } from '../context-types.ts'
 import type { WorkflowRunView } from '../workflow-runs.ts'
-import type { GitGraphOptions, GitGraphResult } from '../git-graph.ts'
+import type { GitGraphOptions, GitGraphResult, GitHistoryOptions, GitHistoryResult } from '../git-graph.ts'
 export type { GitGraphOptions, GitGraphResult, GitGraphEntry, GitGraphBranch } from '../git-graph.ts'
 
 /** One wire failure. */
@@ -503,7 +503,12 @@ export const api = {
   gitStatus: (scope: SessionScope, worktree?: string, signal?: AbortSignal) =>
     call<GitStatusResult>('git.status', gitPayload(scope, worktree, {}), signal),
   gitDiff: (scope: SessionScope, path: string | undefined, staged: boolean, worktree?: string, signal?: AbortSignal) =>
-    call<{ diff: string }>('git.diff', gitPayload(scope, worktree, { ...(path !== undefined ? { path } : {}), staged }), signal),
+    call<{ diff: string; hunkSnapshot?: string }>('git.diff', gitPayload(scope, worktree, {
+      ...(path !== undefined ? { path, includeHunks: true } : {}), staged,
+    }), signal),
+  /** Apply a hunk from the displayed single-file diff to the index. */
+  gitApplyHunk: (scope: SessionScope, path: string, staged: boolean, hunkSnapshot: string, hunkIndex: number, worktree?: string) =>
+    call<{ ok: true }>('git.apply-hunk', gitPayload(scope, worktree, { path, staged, hunkSnapshot, hunkIndex })),
   gitStage: (scope: SessionScope, path?: string, worktree?: string) =>
     call<{ ok: true }>('git.stage', gitPayload(scope, worktree, { ...(path !== undefined ? { path } : {}) })),
   gitUnstage: (scope: SessionScope, path?: string, worktree?: string) =>
@@ -543,9 +548,9 @@ export const api = {
   /** Read-only topological history; stale cursors require a fresh first page. */
   gitGraph: (scope: SessionScope, options: GitGraphOptions = {}, worktree?: string, signal?: AbortSignal) =>
     call<GitGraphResult>('git.graph', gitPayload(scope, worktree, { ...options }), signal),
-  /** 图形界面超过分支上限时读取经状态指纹校验的分页历史。 */
-  gitHistory: (scope: SessionScope, options: { count?: number; cursor?: string } = {}, worktree?: string, signal?: AbortSignal) =>
-    call<{ isRepo: boolean; root?: string; entries: GitGraphResult['entries']; hasMore: boolean; nextCursor?: string; snapshot: string }>('git.history', gitPayload(scope, worktree, options), signal),
+  /** Paginated linear history, optionally limited to one side of the upstream comparison. */
+  gitHistory: (scope: SessionScope, options: GitHistoryOptions = {}, worktree?: string, signal?: AbortSignal) =>
+    call<GitHistoryResult>('git.history', gitPayload(scope, worktree, { ...options }), signal),
   /** Recent commit history, lazily pageable (skip/count; defaults 0/30). */
   gitLog: (scope: SessionScope, count?: number, skip?: number, worktree?: string, signal?: AbortSignal) =>
     call<GitLogEntry[]>('git.log', gitPayload(scope, worktree, {

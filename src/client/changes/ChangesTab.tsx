@@ -240,6 +240,7 @@ export function ChangesTab({ ctx, scope, tab, visible, onOpenFile, onOpenDiff }:
    *  the user is on (the default is decided when the entry arrives). */
   const previewGraphCommit = (ref: SidebarDiffRef): void => {
     setSelection({ kind: 'git', ref })
+    if (bottomTab === 'content') chooseBottomTab('diff')
   }
 
   /** Preview one session op by callId (the tab re-derives it each render). A
@@ -314,7 +315,7 @@ export function ChangesTab({ ctx, scope, tab, visible, onOpenFile, onOpenDiff }:
           onPreview={previewGit}
           selectedRef={previewTarget !== null && previewTarget.kind === 'git' ? previewTarget.ref : null}
           onGraphPreview={previewGraphCommit}
-          onClearPreview={() => { setSelection(null) }}
+          onClearPreview={() => { setSelection(current => current?.kind === 'git' ? null : current) }}
           onDetailsChange={reportGraphDetails}
         />
       </div>

@@ -85,6 +85,7 @@ function mountGit(
     scope?: { sessionId: string; cwd?: string }
     visible?: boolean
     ctx?: Context
+    onClearPreview?: () => void
   } = {},
 ): void {
   act(() => {
@@ -92,6 +93,7 @@ function mountGit(
       scope: options.scope ?? { sessionId: 'session', cwd: MAIN },
       onOpenFile: () => {},
       onPreview: () => {},
+      onClearPreview: options.onClearPreview,
       selectedRef: null,
       visible: options.visible ?? true,
       ...(options.ctx === undefined ? {} : { ctx: options.ctx }),
@@ -148,12 +150,13 @@ describe('GitLens (changes tab, git lens) linked-worktree consistency', () => {
       names: target === AGENT ? ['agent'] : ['main'],
     }))
     const graph = vi.spyOn(api, 'gitGraph').mockImplementation(async (_scope, _options, target) => graphFor(target))
+    const clearPreview = vi.fn()
 
     const container = document.createElement('div')
     document.body.append(container)
     const root: Root = createRoot(container)
     try {
-      mountGit(root)
+      mountGit(root, { onClearPreview: clearPreview })
       await flushEffects()
 
       // A clean primary + exactly one dirty linked checkout auto-selects the
@@ -169,9 +172,11 @@ describe('GitLens (changes tab, git lens) linked-worktree consistency', () => {
       expect([...container.querySelectorAll('select')]).toHaveLength(1)
       const options = openMoreSubmenu(container, t('worktree'))
       expect(options.map(button => button.textContent)).toEqual(['main · main (0)', 'agent · agent (1)'])
+      clearPreview.mockClear()
       await act(async () => { options[0]!.click() })
       await flushEffects()
 
+      expect(clearPreview).toHaveBeenCalledTimes(1)
       expect(branchButton(container).textContent).toBe('main*')
       expect(container.textContent).toContain('main-change.ts')
       expect(container.textContent).toContain('Main checkout commit')

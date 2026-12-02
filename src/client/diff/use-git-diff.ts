@@ -11,10 +11,13 @@
  * The hook is inert (`loading:false`, no fetch) for a `null` ref, which is
  * how the preview pane hosts non-git (session-op) targets.
  */
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { SessionScope } from '../api.ts'
-import { api } from '../api.ts'
+import { api, SidebarApiError } from '../api.ts'
+import { t } from '../locales.ts'
 import type { SidebarDiffRef } from '../state.ts'
+import { invalidateGitStatus } from '../ui/git-status.ts'
+import type { DiffHunkAction } from './DiffRows.tsx'
 import { resolveSidebarPath } from '../paths.ts'
 import { displayPath, foldRowsFromContents, type DiffFile, type DiffRow, type FoldSegment } from './rows.ts'
 
@@ -31,86 +34,88 @@ export interface GitDiffTarget {
   refresh(): void
   /** The on-demand fold loader `DiffFiles` forwards to its rows (undefined without a ref). */
   resolveFold: ((file: DiffFile, segment: FoldSegment) => Promise<readonly DiffRow[]>) | undefined
+  /** The displayed side after falling back from an empty staged or unstaged diff. */
+  displayedStaged: boolean | undefined
+  hunkAction: DiffHunkAction | undefined
+  hunkError: string | null
+  hunkStatus: string | null
+}
+
+interface DiffLoadTarget {
+  ref: SidebarDiffRef | null
+  sessionId: string
+  cwd: string | undefined
+}
+
+interface LoadedDiff {
+  load: { target: DiffLoadTarget; tick: number }
+  diff: string | null
+  error?: string
+  untracked?: string
+  staged?: boolean
+  hunkSnapshot?: string
 }
 
 /**
  * Load one git diff target (worktree change or commit patch) and expose its
  * on-demand fold expansion. `ref === null` keeps every value inert.
  */
-export function useGitDiffTarget(ref: SidebarDiffRef | null, scope: SessionScope): GitDiffTarget {
+export function useGitDiffTarget(ref: SidebarDiffRef | null, scope: SessionScope, focusAction?: () => void): GitDiffTarget {
   const [tick, setTick] = useState(0)
-  const [loading, setLoading] = useState(ref !== null)
-  const [error, setError] = useState<string | null>(null)
-  const [diffText, setDiffText] = useState<string | null>(null)
-  const [untracked, setUntracked] = useState<string | undefined>(undefined)
-  // The staged flag of the side ACTUALLY rendered: when the requested side's
-  // diff came back empty the load falls back to the other side, and the fold
-  // expansion must read that side's revisions (else the sliced line numbers
-  // land on the wrong contents).
-  const [effectiveStaged, setEffectiveStaged] = useState<boolean | null>(null)
+  const [result, setResult] = useState<LoadedDiff | null>(null)
+  const [hunkBusy, setHunkBusy] = useState(false)
+  const [hunkFeedback, setHunkFeedback] = useState<{ target: DiffLoadTarget; kind: 'status' | 'error'; message: string } | null>(null)
+  const hunkLock = useRef(false)
 
-  // Granular scope fields: only these three gate the target (this hook also
-  // accepts a caller-assembled scope).
-  const sessionId = scope.sessionId
-  const cwd = scope.cwd
+  const { sessionId, cwd } = scope
   const repoRoot = ref?.repoRoot
   const gitScope = useMemo<SessionScope>(
     () => ({ sessionId, cwd, ...(repoRoot !== undefined ? { repoRoot } : {}) }),
     [sessionId, cwd, repoRoot],
   )
+  const target = useMemo<DiffLoadTarget>(() => ({ ref, sessionId, cwd }), [ref, sessionId, cwd])
+  const load = useMemo(() => ({ target, tick }), [target, tick])
+  const loaded = result?.load === load ? result : null
+  const latestTarget = useRef<DiffLoadTarget | null>(null)
+  useLayoutEffect(() => {
+    latestTarget.current = target
+    return () => { latestTarget.current = null }
+  }, [target])
 
   useEffect(() => {
     if (ref === null) return
     let cancelled = false
-    const paneScope: SessionScope = { sessionId, cwd, ...(ref.repoRoot !== undefined ? { repoRoot: ref.repoRoot } : {}) }
-    setLoading(true)
-    setError(null)
-    setDiffText(null)
-    setUntracked(undefined)
-    setEffectiveStaged(null)
-    const load = async (): Promise<void> => {
-      try {
-        if (ref.kind === 'commit') {
-          const result = await api.gitCommitDiff(paneScope, ref.hashFull, ref.worktree)
-          if (!cancelled) setDiffText(result.diff)
-          return
+    const read = async (): Promise<Omit<LoadedDiff, 'load'>> => {
+      if (ref.kind === 'commit') return api.gitCommitDiff(gitScope, ref.hashFull, ref.worktree)
+
+      let staged = ref.staged
+      let patch = await api.gitDiff(gitScope, ref.path, staged, ref.worktree)
+      if (patch.diff === '') {
+        const other = await api.gitDiff(gitScope, ref.path, !staged, ref.worktree)
+        if (other.diff !== '') {
+          patch = other
+          staged = !staged
         }
-        let result = await api.gitDiff(paneScope, ref.path, ref.staged, ref.worktree)
-        if (result.diff === '') {
-          // The requested side is empty — try the OTHER side once (the change
-          // may have moved sides after the preview target was minted).
-          const other = await api.gitDiff(paneScope, ref.path, !ref.staged, ref.worktree)
-          if (other.diff !== '') {
-            result = other
-            if (!cancelled) setEffectiveStaged(!ref.staged)
-          }
-        }
-        if (result.diff !== '') {
-          if (!cancelled) setDiffText(result.diff)
-          return
-        }
-        // Empty diff: an untracked file (git diff never lists it) falls back
-        // to a full-file addition from its content. A child-repo path is
-        // relative to ref.repoRoot, not the session cwd or the linked-worktree
-        // root, so the read resolves against whichever the ref carries.
-        if (ref.untracked === true && !ref.staged) {
-          const text = await api.fsRead(paneScope, resolveSidebarPath(ref.repoRoot ?? ref.worktree ?? cwd, ref.path))
-          if (!cancelled) {
-            setDiffText('')
-            if (text.kind === 'text') setUntracked(text.content)
-          }
-          return
-        }
-        if (!cancelled) setDiffText('')
-      } catch (reason) {
-        if (!cancelled) setError(reason instanceof Error ? reason.message : String(reason))
-      } finally {
-        if (!cancelled) setLoading(false)
       }
+      if (patch.diff !== '') return { ...patch, staged }
+
+      if (ref.untracked === true && !ref.staged) {
+        const text = await api.fsRead(gitScope, resolveSidebarPath(ref.repoRoot ?? ref.worktree ?? cwd, ref.path))
+        if (text.kind === 'text') return { diff: '', untracked: text.content }
+      }
+      return { diff: '' }
     }
-    void load()
+    void read().then(
+      content => { if (!cancelled) setResult({ load, ...content }) },
+      reason => {
+        if (!cancelled) setResult({ load, diff: null, error: reason instanceof Error ? reason.message : String(reason) })
+      },
+    )
     return () => { cancelled = true }
-  }, [ref, sessionId, cwd, tick])
+  }, [ref, gitScope, cwd, load])
+
+  // Fold expansion and staging both follow the side that is actually on screen.
+  const effectiveStaged = loaded?.staged
 
   // ── On-demand git fold expansion: a fold's hidden rows come from both
   //    sides' full contents (git.show / fsRead), fetched ONCE per file so
@@ -177,7 +182,55 @@ export function useGitDiffTarget(ref: SidebarDiffRef | null, scope: SessionScope
       sidesOf(file).then(sides => foldRowsFromContents(segment, sides.old, sides.new))
   }, [ref, gitScope, effectiveStaged, cwd])
 
-  const refresh = useCallback((): void => { setTick(value => value + 1) }, [])
+  const refresh = useCallback((): void => {
+    setHunkFeedback(null)
+    setTick(value => value + 1)
+  }, [])
 
-  return { loading, error, diffText, untracked, refresh, resolveFold }
+  const applyHunk = async (index: number, keyboard: boolean): Promise<void> => {
+    if (ref?.kind !== 'worktree' || loaded?.hunkSnapshot === undefined || loaded.staged === undefined
+      || latestTarget.current !== target || hunkLock.current) return
+    hunkLock.current = true
+    if (keyboard) focusAction?.()
+    setHunkBusy(true)
+    setHunkFeedback({ target, kind: 'status', message: t('loading') })
+    try {
+      await api.gitApplyHunk(gitScope, ref.path, loaded.staged, loaded.hunkSnapshot, index, ref.worktree)
+      invalidateGitStatus(sessionId)
+      if (latestTarget.current === target) {
+        setHunkFeedback({ target, kind: 'status', message: t(loaded.staged ? 'gitHunkUnstaged' : 'gitHunkStaged') })
+        setTick(value => value + 1)
+      }
+    } catch (reason) {
+      if (latestTarget.current !== target) return
+      const stale = reason instanceof SidebarApiError && reason.code === 'git-hunk-stale'
+      const message = stale ? t('gitHunkStale')
+        : `${t('gitHunkFailed')}. ${reason instanceof Error ? reason.message : String(reason)}`
+      setHunkFeedback({ target, kind: 'error', message })
+      if (stale) {
+        invalidateGitStatus(sessionId)
+        setTick(value => value + 1)
+      }
+    } finally {
+      hunkLock.current = false
+      if (latestTarget.current !== null) setHunkBusy(false)
+    }
+  }
+  const hunkAction: DiffHunkAction | undefined = ref?.kind === 'worktree' && loaded?.hunkSnapshot !== undefined && effectiveStaged !== undefined
+    ? { label: t(effectiveStaged ? 'unstageHunk' : 'stageHunk'), busy: hunkBusy, apply: (index, keyboard) => { void applyHunk(index, keyboard) } }
+    : undefined
+  const feedback = hunkFeedback?.target === target ? hunkFeedback : null
+
+  return {
+    loading: ref !== null && loaded === null,
+    error: loaded?.error ?? null,
+    diffText: loaded?.diff ?? null,
+    untracked: loaded?.untracked,
+    refresh,
+    resolveFold,
+    displayedStaged: effectiveStaged,
+    hunkAction,
+    hunkError: feedback?.kind === 'error' ? feedback.message : null,
+    hunkStatus: feedback?.kind === 'status' ? feedback.message : null,
+  }
 }

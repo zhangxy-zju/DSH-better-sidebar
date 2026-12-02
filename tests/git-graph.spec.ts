@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
-import { gitGraph, gitHistory } from '../src/git-graph.ts'
+import { gitGraph, gitHistory, type GitHistoryOptions } from '../src/git-graph.ts'
 
 const dirs: string[] = []
 // macOS tmpdir() keeps the /var symlink while git reports the resolved
@@ -150,6 +150,8 @@ describe('read-only Git graph', () => {
     git(dir, 'update-ref', 'refs/heads/generated-0999', base)
     await expect(gitGraph(dir)).rejects.toMatchObject({ code: 'graph-limit' })
     expect((await gitHistory(dir, { count: 1 })).entries[0]?.subject).toBe('head')
+    git(dir, 'branch', '--set-upstream-to=generated-0000')
+    expect((await gitHistory(dir, { direction: 'outgoing', count: 1 })).entries[0]?.subject).toBe('head')
   })
 
   it('detects detached HEAD movement and shallow-boundary changes between history pages', async () => {
@@ -167,6 +169,101 @@ describe('read-only Git graph', () => {
     const shallowPage = await gitHistory(dir, { count: 1 })
     writeFileSync(shallow, `${second}\n${firstCommit}\n`)
     await expect(gitHistory(dir, { count: 1, cursor: shallowPage.nextCursor })).rejects.toMatchObject({ code: 'graph-stale' })
+  })
+
+  it('pages only the checked-out branch and its configured tracking ref without writes', async () => {
+    const dir = repo()
+    const base = commit(dir, 'base')
+    git(dir, 'checkout', '-b', 'remote-release')
+    const incomingOld = commit(dir, 'incoming old')
+    const incomingTip = commit(dir, 'incoming tip\n\nFull incoming message')
+    git(dir, 'checkout', 'main')
+    const outgoingOld = commit(dir, 'outgoing old')
+    const outgoingTip = commit(dir, 'outgoing tip')
+    git(dir, 'remote', 'add', 'mirror', join(dir, 'unavailable-remote'))
+    git(dir, 'update-ref', 'refs/remotes/mirror/release', incomingTip)
+    git(dir, 'update-ref', 'refs/remotes/origin/main', outgoingTip)
+    git(dir, 'branch', '--set-upstream-to=mirror/release')
+    git(dir, 'branch', '-D', 'remote-release')
+    expect(git(dir, 'rev-parse', '@{upstream}')).toBe(incomingTip)
+
+    writeFileSync(join(dir, 'untracked'), 'leave alone')
+    const before = files(dir)
+    const first = await gitHistory(dir, { direction: 'incoming', count: 1 })
+    expect(first.entries).toEqual([expect.objectContaining({ hashFull: incomingTip, parents: [incomingOld], message: expect.stringContaining('Full incoming message') })])
+    expect(first.hasMore).toBe(true)
+    const next = await gitHistory(dir, { direction: 'incoming', count: 1, cursor: first.nextCursor })
+    expect(next.entries).toEqual([expect.objectContaining({ hashFull: incomingOld, parents: [base] })])
+    expect(next).toMatchObject({ hasMore: false, snapshot: first.snapshot })
+    const outgoing = await gitHistory(dir, { direction: 'outgoing' })
+    expect(outgoing.entries.map(entry => entry.hashFull)).toEqual([outgoingTip, outgoingOld])
+    expect(files(dir)).toEqual(before)
+
+    git(dir, 'update-ref', '-d', 'refs/remotes/mirror/release')
+    await expect(gitHistory(dir, { direction: 'incoming' })).rejects.toMatchObject({ code: 'graph-no-upstream' })
+    await expect(gitHistory(dir, { direction: 'incoming', cursor: first.nextCursor })).rejects.toMatchObject({ code: 'graph-stale' })
+    git(dir, 'branch', '--unset-upstream')
+    await expect(gitHistory(dir, { direction: 'outgoing' })).rejects.toMatchObject({ code: 'graph-no-upstream' })
+  })
+
+  it('invalidates directional cursors on checkout, tip movement and upstream configuration changes', async () => {
+    const dir = repo()
+    const base = commit(dir, 'base')
+    git(dir, 'branch', 'tracking')
+    git(dir, 'branch', '--set-upstream-to=tracking')
+    const older = commit(dir, 'older')
+    commit(dir, 'newer')
+    const outgoingPage = () => gitHistory(dir, { direction: 'outgoing', count: 1 })
+    const first = await outgoingPage()
+    await expect(gitHistory(dir, { direction: 'incoming', cursor: first.nextCursor })).rejects.toMatchObject({ code: 'graph-stale' })
+    await expect(gitHistory(dir, { cursor: first.nextCursor })).rejects.toMatchObject({ code: 'graph-stale' })
+    commit(dir, 'moved HEAD')
+    const expectStale = (cursor: string | undefined) => expect(gitHistory(dir, { direction: 'outgoing', cursor })).rejects.toMatchObject({ code: 'graph-stale' })
+    await expectStale(first.nextCursor)
+
+    const beforeUpstreamMove = await outgoingPage()
+    git(dir, 'update-ref', 'refs/heads/tracking', older, base)
+    await expectStale(beforeUpstreamMove.nextCursor)
+
+    const beforeRetarget = await outgoingPage()
+    git(dir, 'branch', 'alternative', older)
+    git(dir, 'branch', '--set-upstream-to=alternative')
+    await expectStale(beforeRetarget.nextCursor)
+
+    const beforeCheckout = await outgoingPage()
+    git(dir, 'checkout', '-b', 'another')
+    git(dir, 'branch', '--set-upstream-to=alternative')
+    await expectStale(beforeCheckout.nextCursor)
+
+    const beforeUpstreamLoss = await outgoingPage()
+    git(dir, 'branch', '-D', 'alternative')
+    await expectStale(beforeUpstreamLoss.nextCursor)
+    await expect(gitHistory(dir, { direction: 'outgoing' })).rejects.toMatchObject({ code: 'graph-no-upstream' })
+  })
+
+  it('reads the linked worktree branch and distinguishes empty and missing upstreams', async () => {
+    const dir = repo()
+    commit(dir, 'base')
+    git(dir, 'branch', 'integration')
+    git(dir, 'branch', '--set-upstream-to=integration')
+    for (const direction of ['incoming', 'outgoing'] as const) {
+      expect(await gitHistory(dir, { direction })).toMatchObject({ entries: [], hasMore: false })
+    }
+    const linked = join(temp(), 'linked')
+    git(dir, 'worktree', 'add', '-b', 'topic', linked)
+    git(linked, 'branch', '--set-upstream-to=integration')
+    const head = commit(linked, 'linked outgoing')
+    expect((await gitHistory(linked, { direction: 'outgoing' }, dir)).entries.map(entry => entry.hashFull)).toEqual([head])
+    expect((await gitHistory(dir, { direction: 'outgoing' })).entries).toEqual([])
+    git(linked, 'checkout', '--detach')
+    await expect(gitHistory(linked, { direction: 'outgoing' })).rejects.toMatchObject({ code: 'graph-no-upstream' })
+    await expect(gitHistory(repo(), { direction: 'incoming' })).rejects.toMatchObject({ code: 'graph-no-upstream' })
+  })
+
+  it('rejects unknown history directions', async () => {
+    for (const direction of ['--all', 'sideways', null, 123]) {
+      await expect(gitHistory('.', { direction: direction as GitHistoryOptions['direction'] })).rejects.toMatchObject({ code: 'bad-request' })
+    }
   })
 
   it('rejects stale pages when refs move or the filter changes', async () => {
@@ -191,6 +288,11 @@ describe('read-only Git graph', () => {
       commit(join(container, name), name)
     }
     expect((await gitGraph(container, {}, join(container, 'b'))).entries[0]?.subject).toBe('b')
+    const firstRepo = join(container, 'a')
+    git(firstRepo, 'branch', 'tracking')
+    git(firstRepo, 'branch', '--set-upstream-to=tracking')
+    const defaultHead = commit(firstRepo, 'default repository outgoing')
+    expect((await gitHistory(container, { direction: 'outgoing' })).entries.map(entry => entry.hashFull)).toEqual([defaultHead])
     const linked = join(temp(), 'linked')
     git(join(container, 'b'), 'worktree', 'add', '--detach', linked)
     const head = commit(linked, 'linked only')

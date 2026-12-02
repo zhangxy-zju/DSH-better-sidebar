@@ -40,6 +40,7 @@ import { launchExternal } from './open-external.ts'
 import { createArchiveTasks, respondArchiveDownload, type ArchiveTasks } from './archive-route.ts'
 import * as git from './git.ts'
 import { gitGraph, gitHistory, type GitGraphOptions, type GitHistoryOptions } from './git-graph.ts'
+import { applyDiffHunk, readHunkDiff } from './git-hunks.ts'
 import { SettingsConflictError } from '@deepseek-ai/dsh-settings'
 import { AgentOpenRegistry, registerOpenTool, type AgentOpenRequest } from './agent-opens.ts'
 import { buildSubagentLiveApi, type SidebarSubagentLiveRoutes } from './subagent-live-route.ts'
@@ -977,10 +978,31 @@ function buildApi(
     },
     'git.diff': async (payload) => {
       const { cwd } = await gitCwdOf(payload)
-      const record = payload as { path?: unknown; staged?: unknown }
+      const record = payload as { path?: unknown; staged?: unknown; includeHunks?: unknown }
       const repoRoot = selectedRepoOf(payload)
       const path = record.path === undefined ? undefined : await resolveStatusPath(cwd, requireString(payload, 'path'), repoRoot)
-      return { diff: await git.diff(cwd, path, record.staged === true, repoRoot) }
+      const staged = record.staged === true
+      if (path !== undefined && record.includeHunks === true) return readHunkDiff(cwd, path, staged, repoRoot)
+      return { diff: await git.diff(cwd, path, staged, repoRoot) }
+    },
+    'git.apply-hunk': async (payload) => {
+      const record = payload as { staged?: unknown; hunkIndex?: unknown } | null
+      if (typeof record?.staged !== 'boolean' || typeof record.hunkIndex !== 'number') {
+        throw new SidebarError('bad-request', 'expected a staged flag and a hunk index')
+      }
+      const { cwd } = await gitCwdOf(payload)
+      const repoRoot = selectedRepoOf(payload)
+      const path = await resolveStatusPath(cwd, requireString(payload, 'path'), repoRoot)
+      const snapshot = requireString(payload, 'hunkSnapshot')
+      try {
+        await applyDiffHunk(cwd, path, record.staged, snapshot, record.hunkIndex, repoRoot)
+      } catch (error) {
+        if (error instanceof git.GitCommandError && (error.code === 'git-hunk-stale' || error.code === 'bad-request')) {
+          throw new SidebarError(error.code, error.message, error.code === 'git-hunk-stale' ? 409 : 400)
+        }
+        throw error
+      }
+      return { ok: true }
     },
     // The editor's change gutter asks for the WHOLE uncommitted change of one
     // file (worktree against HEAD, staged and unstaged together) — the two
@@ -1053,7 +1075,7 @@ function buildApi(
       const { cwd } = await gitCwdOf(payload)
       try { return await gitHistory(cwd, payload as GitHistoryOptions, selectedRepoOf(payload)) }
       catch (error) {
-        if (error instanceof git.GitCommandError && (error.code === 'graph-stale' || error.code === 'graph-limit' || error.code === 'bad-request')) {
+        if (error instanceof git.GitCommandError && (error.code === 'graph-stale' || error.code === 'graph-limit' || error.code === 'graph-no-upstream' || error.code === 'bad-request')) {
           throw new SidebarError(error.code, error.message, error.code === 'graph-stale' ? 409 : 400)
         }
         throw error

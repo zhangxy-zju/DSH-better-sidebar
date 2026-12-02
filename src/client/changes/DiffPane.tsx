@@ -263,7 +263,9 @@ export function DiffPane({ target, ctx, scope, height, onHeightCommit, onClose, 
   /** The git target when it is a WORKTREE file (the only git target with a
    *  content view, and the only one carrying a `path`). */
   const gitWorktree = gitRef !== null && gitRef.kind === 'worktree' ? gitRef : null
-  const { loading, error, diffText, untracked, refresh, resolveFold } = useGitDiffTarget(gitRef, scope)
+  const diffHead = useRef<HTMLDivElement>(null)
+  const { loading, error, diffText, untracked, refresh, resolveFold, displayedStaged, hunkAction, hunkError, hunkStatus } =
+    useGitDiffTarget(gitRef, scope, () => { diffHead.current?.focus() })
   /** The host's "open / reveal outside the GUI" capability. Probed once per
    *  pane: a desktop-less deployment hides the two exits instead of offering
    *  dead buttons. */
@@ -614,14 +616,16 @@ export function DiffPane({ target, ctx, scope, height, onHeightCommit, onClose, 
     <div className={css.diffPane} style={{ height: paneHeight }}>
       {handle}
       {strip}
-      <div className={css.diffHead}>
+      <div className={css.diffHead} ref={diffHead} tabIndex={target.kind === 'git' ? -1 : undefined}
+        role={target.kind === 'git' ? 'group' : undefined} aria-label={target.kind === 'git' ? title : undefined}>
         {target.kind === 'op' && (
           <StatusBadge tone={target.op.kind}>
             {t(target.op.kind === 'read' ? 'changesRead' : target.op.kind === 'write' ? 'changesWrite' : 'changesEdit')}
           </StatusBadge>
         )}
         {target.kind === 'git' && target.ref.kind === 'worktree' && (
-          <StatusBadge tone="neutral">{target.ref.staged ? t('staged') : t('unstaged')}</StatusBadge>
+          <StatusBadge tone="neutral">{(active === 'diff' ? displayedStaged ?? target.ref.staged : target.ref.staged)
+            ? t('staged') : t('unstaged')}</StatusBadge>
         )}
         {target.kind === 'git' && target.ref.kind === 'commit' && (
           <StatusBadge tone="neutral">{target.ref.hash}</StatusBadge>
@@ -699,6 +703,8 @@ export function DiffPane({ target, ctx, scope, height, onHeightCommit, onClose, 
         )}
         {hasStrip ? null : closeButton}
       </div>
+      {active === 'diff' && hunkStatus !== null && <Notice kind="hint" role="status">{hunkStatus}</Notice>}
+      {active === 'diff' && hunkError !== null && <Notice kind="error">{hunkError}</Notice>}
       {active === 'content'
         ? (hasContentTab ? contentBody : <PaneEmpty text={t('changesNoContent')} />)
         : active === 'diff'
@@ -740,6 +746,7 @@ export function DiffPane({ target, ctx, scope, height, onHeightCommit, onClose, 
                           diff={diffText ?? ''}
                           parsed={untracked === undefined ? gitParsed ?? undefined : undefined}
                           resolveFold={resolveFold}
+                          hunkAction={hunkAction}
                           untrackedPath={untracked !== undefined && target.ref.kind === 'worktree' ? target.ref.path : undefined}
                           untrackedContent={untracked}
                         />

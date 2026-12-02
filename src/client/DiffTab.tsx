@@ -10,24 +10,31 @@
  * untracked fallbacks and the per-file fold cache cannot drift apart);
  * rendering goes through the shared {@link DiffFiles} renderer.
  */
+import { useRef } from 'react'
 import { IconRefreshOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
 import type { SessionScope } from './api.ts'
 import type { SidebarDiffRef } from './state.ts'
 import { DiffFiles } from './diff/DiffFiles.tsx'
 import { useGitDiffTarget } from './diff/use-git-diff.ts'
 import { t } from './locales.ts'
+import { baseName, resolveSidebarPath } from './paths.ts'
 import css from './sidebar.module.css'
 
 export function DiffTab(props: { scope: SessionScope; diff: SidebarDiffRef }) {
   const { scope, diff } = props
-  const { loading, error, diffText, untracked, refresh, resolveFold } = useGitDiffTarget(diff, scope)
+  const header = useRef<HTMLDivElement>(null)
+  const { loading, error, diffText, untracked, refresh, resolveFold, hunkAction, hunkError, hunkStatus } =
+    useGitDiffTarget(diff, scope, () => { header.current?.focus() })
+  const root = diff.worktree ?? diff.repoRoot
+  const shortRoot = root === undefined ? '' : baseName(root)
+  const title = diff.kind === 'worktree' ? diff.path : `${diff.hash} ${diff.subject}`
+  const label = diff.kind === 'worktree' && shortRoot !== '' ? `${shortRoot} · ${diff.path}` : title
+  const hint = diff.kind === 'worktree' ? resolveSidebarPath(root ?? scope.cwd, diff.path) : title
 
   return (
     <div className={css.gitDiffTab}>
-      <div className={css.gitDiffTabHeader}>
-        <span className={css.gitDiffTabTitle} title={diff.kind === 'worktree' ? diff.path : `${diff.hash} ${diff.subject}`}>
-          {diff.kind === 'worktree' ? diff.path : `${diff.hash} ${diff.subject}`}
-        </span>
+      <div className={css.gitDiffTabHeader} ref={header} tabIndex={-1} role="group" aria-label={label}>
+        <span className={css.gitDiffTabTitle} title={hint}>{label}</span>
         <button
           type="button"
           className={css.iconButton}
@@ -38,13 +45,15 @@ export function DiffTab(props: { scope: SessionScope; diff: SidebarDiffRef }) {
           <IconRefreshOutlineRegular size={14} />
         </button>
       </div>
+      {hunkError !== null && <div className={css.gitError} role="alert">{hunkError}</div>}
+      {hunkStatus !== null && <div className={css.gitPlaceholder} role="status">{hunkStatus}</div>}
       {loading && <div className={css.gitPlaceholder}>{t('loading')}</div>}
       {!loading && error !== null && <div className={css.gitError}>{t('diffLoadError')}: {error}</div>}
       {!loading && error === null && diffText !== null && (
         <>
           {untracked !== undefined
             ? <DiffFiles diff="" untrackedPath={diff.kind === 'worktree' ? diff.path : ''} untrackedContent={untracked} />
-            : <DiffFiles diff={diffText} resolveFold={resolveFold} />}
+            : <DiffFiles diff={diffText} resolveFold={resolveFold} hunkAction={hunkAction} />}
           {diffText === '' && untracked === undefined && (
             <div className={css.gitEmpty}>{t('diffEmpty')}</div>
           )}

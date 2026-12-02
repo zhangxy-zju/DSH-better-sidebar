@@ -12,7 +12,7 @@ import clsx from 'clsx'
 import { t } from '../locales.ts'
 import { diffStats, displayPath, parseUnifiedDiff, unifiedSegments, untrackedFile, type DiffFile, type DiffRow, type FoldSegment, type ParsedDiff } from './rows.ts'
 import { langOfPath } from './highlight.ts'
-import { DiffRows } from './DiffRows.tsx'
+import { DiffRows, type DiffHunkAction } from './DiffRows.tsx'
 import css from './diff.module.css'
 
 const TEST_PATH = /(^|\/)(?:__tests__|tests?|specs?|fixtures?|mocks?|snapshots?)(?:\/|$)|\.(?:test|spec)\.[^/]+$/i
@@ -33,7 +33,8 @@ const SOURCE_PATH = /\.(?:js|jsx|mjs|cjs|ts|tsx|mts|cts|py|pyw|rb|php|java|kt|kt
 const DEFAULT_EXPANDED_LINE_BUDGET = 2_000
 
 /** Source files open by default; tests, docs, generated files and unknown types stay folded. */
-function defaultExpandedFiles(files: readonly DiffFile[]): Set<number> {
+function defaultExpandedFiles(files: readonly DiffFile[], canStage: boolean): Set<number> {
+  if (canStage) return new Set([0])
   const expanded = new Set<number>()
   let budget = 0
   files.forEach((file, index) => {
@@ -78,17 +79,20 @@ export interface DiffFilesProps {
    *  folds without `rows` stay non-expandable (session-op diffs and
    *  untracked additions always carry theirs). */
   resolveFold?: (file: DiffFile, segment: FoldSegment) => Promise<readonly DiffRow[]>
+  /** Actions are scoped to the one file whose patch the host verified. */
+  hunkAction?: DiffHunkAction
 }
 
-export function DiffFiles({ diff, parsed: provided, untrackedPath, untrackedContent, resolveFold }: DiffFilesProps) {
+export function DiffFiles({ diff, parsed: provided, untrackedPath, untrackedContent, resolveFold, hunkAction }: DiffFilesProps) {
   const parsed = useMemo(() => {
     if (untrackedPath !== undefined) {
       return { files: [untrackedFile(untrackedPath, untrackedContent ?? '')] }
     }
     return provided ?? parseUnifiedDiff(diff)
   }, [provided, diff, untrackedPath, untrackedContent])
-  const [expandedFiles, setExpandedFiles] = useState<Set<number>>(() => defaultExpandedFiles(parsed.files))
-  useEffect(() => { setExpandedFiles(defaultExpandedFiles(parsed.files)) }, [parsed])
+  const canStage = hunkAction !== undefined && parsed.files.length === 1 && untrackedPath === undefined
+  const [expandedFiles, setExpandedFiles] = useState<Set<number>>(() => defaultExpandedFiles(parsed.files, canStage))
+  useEffect(() => { setExpandedFiles(defaultExpandedFiles(parsed.files, canStage)) }, [parsed, canStage])
 
   // One in-flight/resolved promise per file+fold key, so a fold re-clicked
   // after a remount (file header collapsed and re-expanded) resolves without
@@ -154,7 +158,9 @@ export function DiffFiles({ diff, parsed: provided, untrackedPath, untrackedCont
           )}
         </button>
         {expandable && fileExpanded && (
-          <DiffRows segments={segments} lang={langOfPath(to)} resolveFold={resolveFold !== undefined ? (segment) => loadFold(file, segment) : undefined} />
+          <DiffRows segments={segments} lang={langOfPath(to)}
+            resolveFold={resolveFold !== undefined ? (segment) => loadFold(file, segment) : undefined}
+            hunkAction={canStage ? hunkAction : undefined} />
         )}
       </div>
     )
