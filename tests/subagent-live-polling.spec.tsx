@@ -1,8 +1,7 @@
 /**
- * Component-level regression for the Subagent page live preview polling:
- * one shared `subagents.live` request per refresh, never a per-child
- * `subagents.history` call, never a second in-flight request while a slow host
- * is still answering, and never a re-render for a tick that changed nothing.
+ * Component-level regression for the Tasks page polling lifecycle. Idle trees
+ * wait for a running-state update, and a final refresh follows settlement.
+ * Each refresh uses the shared route and serializes requests within its scope.
  */
 // @vitest-environment jsdom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -140,6 +139,138 @@ afterEach(() => {
 })
 
 describe('SubagentView live polling', () => {
+  it('refreshes a 62-child tree on open, while active, and once at settlement', async () => {
+    vi.useFakeTimers()
+    const requestCounts = { live: 0, workflows: 0 }
+    vi.stubGlobal('fetch', async (url: string | URL | Request) => {
+      const method = String(url).split('/').pop()
+      if (method === 'subagents.live') {
+        requestCounts.live += 1
+        return jsonResponse({ ok: true, value: { live: {} } })
+      }
+      if (method === 'workflows.list') {
+        requestCounts.workflows += 1
+        return jsonResponse({ ok: true, value: { runs: [] } })
+      }
+      throw new Error(`unexpected fetch ${String(url)}`)
+    })
+    const direct = Array.from({ length: 61 }, (_, i) => entry(`child-${i + 1}`, 'continuable'))
+    const nested = entry('nested', 'continuable')
+    const idle: SidebarSessionList = {
+      byId: {
+        root: { id: 'root', displayTitle: 'Lead', running: false },
+        ...Object.fromEntries(direct.map(({ id }) => [id, {
+          id, displayTitle: id, origin: 'subagent' as const, parentId: 'root', running: false,
+        }])),
+        nested: { id: 'nested', displayTitle: 'Nested', origin: 'subagent', parentId: 'child-1', running: false },
+      },
+      projectionsBySession: {
+        root: ready(direct),
+        ...Object.fromEntries(direct.map(({ id }) => [id, ready([])])),
+        'child-1': ready([nested]),
+        nested: ready([]),
+      },
+    }
+    const store = makeStore(idle)
+    const ctx = makeCtx(store, vi.fn())
+    const { rerender, unmount } = renderRoot(createElement(SubagentView, { sessionId: 'root', active: true, ctx }))
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(requestCounts).toEqual({ live: 1, workflows: 1 })
+
+    // Root-only work starts before the first child receives a prompt.
+    await act(async () => {
+      store.set({ ...idle, byId: { ...idle.byId, root: { ...idle.byId.root!, running: true } } })
+    })
+    expect(requestCounts).toEqual({ live: 2, workflows: 2 })
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(requestCounts).toEqual({ live: 3, workflows: 3 })
+
+    // A nested child keeps the same tree active after the root becomes idle.
+    await act(async () => {
+      store.set({ ...idle, byId: { ...idle.byId, nested: { ...idle.byId.nested!, running: true } } })
+    })
+    expect(requestCounts).toEqual({ live: 3, workflows: 3 })
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(requestCounts).toEqual({ live: 5, workflows: 4 })
+
+    await act(async () => { store.set(idle) })
+    expect(requestCounts).toEqual({ live: 6, workflows: 5 })
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(requestCounts).toEqual({ live: 6, workflows: 5 })
+
+    rerender(createElement(SubagentView, { sessionId: 'root', active: false, ctx }))
+    rerender(createElement(SubagentView, { sessionId: 'root', active: true, ctx }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(requestCounts).toEqual({ live: 7, workflows: 6 })
+    unmount()
+  })
+
+  it('retries both reads from the refresh button after an idle failure', async () => {
+    vi.useFakeTimers()
+    const calls: string[] = []
+    vi.stubGlobal('fetch', async (url: string | URL | Request) => {
+      const method = String(url).split('/').pop() ?? ''
+      calls.push(method)
+      if (calls.length <= 2) throw new Error('transient read failure')
+      if (method === 'subagents.live') return jsonResponse({ ok: true, value: { live: {} } })
+      if (method === 'workflows.list') return jsonResponse({ ok: true, value: { runs: [] } })
+      throw new Error(`unexpected fetch ${String(url)}`)
+    })
+    const store = makeStore({ byId: { root: { id: 'root', displayTitle: 'Lead', running: false } } })
+    const ctx = makeCtx(store, vi.fn())
+    const refreshProjections = vi.fn(function (this: { list: Store }, _sessionId: string): Promise<void> {
+      expect(this.list).toBe(store)
+      return Promise.resolve()
+    })
+    const { container, unmount } = renderRoot(createElement(SubagentView, {
+      sessionId: 'root', active: true,
+      ctx: { ...ctx, sessions: { ...ctx.sessions, refreshProjections } } as unknown as Context,
+    }))
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(calls).toEqual(['subagents.live', 'workflows.list'])
+    await act(async () => { container.querySelector<HTMLButtonElement>('button[aria-label="刷新"]')!.click() })
+    expect(refreshProjections).toHaveBeenCalledWith('root')
+    expect(calls).toEqual(['subagents.live', 'workflows.list', 'subagents.live', 'workflows.list'])
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(calls).toHaveLength(4)
+    unmount()
+  })
+
+  it('queues the final refresh behind an in-flight request', async () => {
+    vi.useFakeTimers()
+    let liveCalls = 0
+    let resolveFirst: ((response: Response) => void) | undefined
+    const completed = jsonResponse({ ok: true, value: { live: {} } })
+    vi.stubGlobal('fetch', async (url: string | URL | Request) => {
+      const method = String(url).split('/').pop()
+      if (method === 'subagents.live') {
+        liveCalls += 1
+        if (liveCalls === 1) return new Promise<Response>((resolve) => { resolveFirst = resolve })
+        return completed
+      }
+      if (method === 'workflows.list') return jsonResponse({ ok: true, value: { runs: [] } })
+      throw new Error(`unexpected fetch ${String(url)}`)
+    })
+    const running = runningSnapshot()
+    const store = makeStore(running)
+    const { unmount } = renderRoot(createElement(SubagentView, {
+      sessionId: 'root', active: true, ctx: makeCtx(store, vi.fn()),
+    }))
+    expect(liveCalls).toBe(1)
+
+    await act(async () => {
+      const byId = Object.fromEntries(Object.entries(running.byId).map(([id, row]) => [id, { ...row, running: false }]))
+      store.set({ ...running, byId })
+    })
+    expect(liveCalls).toBe(1)
+    await act(async () => { resolveFirst?.(completed) })
+    expect(liveCalls).toBe(2)
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(liveCalls).toBe(2)
+    unmount()
+  })
+
   it('sends one subagents.live per poll and never calls per-child history', async () => {
     vi.useFakeTimers()
     const historySpy = vi.fn()

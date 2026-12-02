@@ -15,7 +15,6 @@ import { createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'
 import { GitLens } from '../src/client/changes/GitLens.tsx'
-import { createSidebarStore } from '../src/client/state.ts'
 import { api, type GitStatusEntry, type GitStatusResult, type GitWorktree } from '../src/client/api.ts'
 import type { BetterSidebarService } from '../src/client/service.ts'
 import { t } from '../src/client/locales.ts'
@@ -91,7 +90,6 @@ function mountGit(
   act(() => {
     root.render(createElement(GitLens, {
       scope: options.scope ?? { sessionId: 'session', cwd: MAIN },
-      store: createSidebarStore(),
       onOpenFile: () => {},
       onPreview: () => {},
       selectedRef: null,
@@ -260,11 +258,11 @@ describe('GitLens (changes tab, git lens) linked-worktree consistency', () => {
       await flushEffects()
 
       // The workspace container's child repositories retain their basename labels.
-      const repoOptions = openMoreSubmenu(container, t('gitRepository'))
-      expect(repoOptions.map(button => button.textContent)).toEqual(['a', 'b'])
+      const repoChips = [...container.querySelectorAll<HTMLButtonElement>('[data-scm-repos] [data-scm-repo]')]
+      expect(repoChips.map(chip => chip.textContent)).toEqual(['a', 'b'])
       const listingsBefore = worktrees.mock.calls.length
 
-      await act(async () => { repoOptions[1]!.click() })
+      await act(async () => { repoChips.find(chip => chip.dataset.scmRepo === REPO_B)!.click() })
       await flushEffects()
 
       // The listing carries the selected repoRoot — a container's own listing
@@ -288,6 +286,7 @@ describe('GitLens (changes tab, git lens) linked-worktree consistency', () => {
       act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
       act(() => { document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true })) })
 
+      // The ⋯ → Repository submenu remains the folded/menu fallback.
       await chooseMoreOption(container, t('gitRepository'), 'a')
       expect(branchButton(container).title).toBe(`${t('branch')}: a-main*`)
       expect(container.querySelector('[data-path="a-change.ts"]')).not.toBeNull()

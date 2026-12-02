@@ -7,13 +7,11 @@
 
 - 宿主：DeepSeek Harness Web `0.2.2-rc.4`。
 
-- 官方基底：[`dsh-better-sidebar 0.32.1`](https://github.com/omdsh-dev/DSH-better-sidebar/releases/tag/v0.32.1)。
-- 本地补丁：`0.32.1-reveal.1`。
-- 安装源码：`/Users/mumu/Documents/Work/ADA/work-summary/ADA_WorkSpace/operations/dsh-better-sidebar`。
-- 取恢复源码：[个人 fork](https://github.com/zhangxy-zju/DSH-better-sidebar)，分支 `feat/reveal-current-file-0321`，恢复时以远端实际 commit 为准。
-- 本目录是保留 `.git` 的插件 checkout；`node_modules/` 是开发依赖，`lib/` 为构建输出。它们不作为同步输入。
-
-官方 0.32.1 不具备完整的一键文件定位入口。这里的补丁在既有目录懒加载基础上实现精确定位；它不是官方新版本的承诺。
+- 官方基底为 [`dsh-better-sidebar 0.33.0`](https://github.com/omdsh-dev/DSH-better-sidebar/releases/tag/v0.33.0)。
+- 本地补丁版本为 `0.33.0-reveal.1`，保留文件精确定位、防重复滚动、子 Agent 模型标识和任务页空闲停刷。
+- 安装源码位于 `/Users/mumu/Documents/Work/ADA/work-summary/ADA_WorkSpace/operations/dsh-better-sidebar`。
+- [个人 fork](https://github.com/zhangxy-zju/DSH-better-sidebar) 的 `feat/reveal-current-file-0321` 分支可恢复旧的 0.32.1 定位补丁。恢复本次升级时使用包含 `v0.33.0` 合并提交的子模块 revision。
+- 本目录保留独立的 Git checkout。`node_modules/` 存放开发依赖，`lib/` 存放构建输出。
 
 ## 换机恢复
 
@@ -23,7 +21,7 @@
 
 先遵循 [DeepSeek Harness 换机交接](../deepseek-harness-dsh/README.md) 恢复 `web` profile、工作区和现有 `com.mumu.dsh-web`，不要用默认 profile 覆盖现有模型/LaunchAgent 配置。
 
-若没有安装 DSH，可先使用这一已验证版本；其它版本需另核对插件 peer 要求和迁移文档（本插件要求 DSH `0.2.2-rc.2+`）：
+可安装已验证的 DSH `0.2.2-rc.4`。本插件的宿主版本范围为 `>=0.2.2-rc.3 <0.3.0`，换用其它版本时按其迁移文档核对。
 
 ```sh
 cd /Users/mumu/Documents/Work/ADA
@@ -51,7 +49,7 @@ node -p "require('$PLUGIN/package.json').version"
 git -C "$PLUGIN" rev-parse --short HEAD
 ```
 
-应看到插件版本 `0.32.1-reveal.1`、父仓登记的对应 commit。若此 revision 已不存在或 fork 无法访问，应先修复仓库/凭据，不能用旧的 specs 路径替代。源码和 README 随 `work-summary-master` + fork 分发；依赖输出不应复制旧设备的绝对路径。
+记录输出的插件版本和提交。恢复本次升级的预期版本为 `0.33.0-reveal.1`。若父仓仍登记旧 revision，可从保留本次升级的检出恢复合并提交。若 revision 缺失或 fork 无法访问，先修复仓库或凭据。源码和 README 随 `work-summary-master` 与 fork 分发。开发依赖在目标机器按锁文件重建。
 
 ### 3. 构建和测试
 
@@ -79,7 +77,7 @@ pnpm check:consumer-types
 3. `install_bundle`：`target=$PLUGIN`。
 
 **网页场景**，在 **插件 → 添加插件** 选择 `PLUGIN`；若同 id 已存在，先停用并移除原官方 bundle 再安装此本地目录。不能把 `package.json` 提供插件名的远程安装与本补丁目录链接机械地重复挂载。
-读取插件管理器返回的 `application` / `nextStep`；已停用与已完整安装并不是一件事。确认版本 `0.32.1-reveal.1` 已启用且 profile 链接指向此目录，不得再指向已移除的 specs 副本：
+读取插件管理器返回的 `application` 和 `nextStep`。回读版本 `0.33.0-reveal.1` 的启用状态，并确认 profile 链接位于上述安装源码目录。
 
 ```sh
 readlink "$HOME/.dsh/profiles/web/node_modules/dsh-better-sidebar"

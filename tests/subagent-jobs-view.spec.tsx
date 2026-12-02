@@ -341,6 +341,39 @@ describe('SubagentView topology (projectionsBySession)', () => {
 })
 
 describe('SubagentView background jobs', () => {
+  it('refreshes an independent background workflow until the job settles', async () => {
+    vi.useFakeTimers()
+    const fetcher = vi.fn(async (url: string | URL | Request) => {
+      const method = String(url).split('/').pop()
+      if (method === 'subagents.live') return jsonResponse({ ok: true, value: { live: {} } })
+      if (method === 'workflows.list') return jsonResponse({ ok: true, value: { runs: [] } })
+      throw new Error(`unexpected fetch ${String(url)}`)
+    })
+    vi.stubGlobal('fetch', fetcher)
+    const callsTo = (method: string): number => fetcher.mock.calls.filter(([url]) => String(url).endsWith(`/${method}`)).length
+    const idle = baseSnapshot()
+    idle.byId.root!.running = false
+    idle.byId.child!.running = false
+    jobsFake.emit({ rows: {} })
+    const { unmount } = await renderPage(makeStore(idle))
+    const workflow = { id: 'workflow-1', kind: 'workflow', label: 'work', startedAt: 1_000, owner: 'root' }
+
+    await act(async () => { jobsFake.emit({ rows: { root: [{ ...workflow, status: 'running' }] } }) })
+    expect(callsTo('workflows.list')).toBe(2)
+    await act(async () => { await vi.advanceTimersByTimeAsync(5_000) })
+    expect(callsTo('workflows.list')).toBe(3)
+    expect(callsTo('subagents.live')).toBe(1)
+
+    await act(async () => {
+      jobsFake.emit({ rows: { root: [{ ...workflow, status: 'completed', finishedAt: 6_000 }] } })
+    })
+    expect(callsTo('workflows.list')).toBe(4)
+    await act(async () => { await vi.advanceTimersByTimeAsync(60_000) })
+    expect(callsTo('workflows.list')).toBe(4)
+    expect(callsTo('subagents.live')).toBe(1)
+    unmount()
+  })
+
   it('renders the tree jobs with status, durations, and owner labels', async () => {
     const store = makeStore(baseSnapshot())
     const { container, unmount } = await renderPage(store)

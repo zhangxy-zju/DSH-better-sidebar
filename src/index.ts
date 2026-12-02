@@ -29,7 +29,7 @@ import {
 import { createProbeGate, listDirectory, messageOf, parentOf, requireAbsolute, rootLabel, type SidebarFsEntry } from './fs-tree.ts'
 import { resolveSessionPath } from './session-path.ts'
 import { createWorkspaceFile, mkdirWorkspaceEntry, renameWorkspaceEntry, removeWorkspaceEntry, writeWorkspaceText, writeWorkspaceUpload } from './fs-operations.ts'
-import { ensureWorkspacePath } from './path-security.ts'
+import { resolveTarget } from './path-security.ts'
 import { searchFiles } from './fs-search.ts'
 import { compileExcludePatterns } from './exclude-patterns.ts'
 import { decodeHtmlUrl } from './html-route.ts'
@@ -72,7 +72,7 @@ import {
 import { FS_TREES_MAX_PATHS } from './fs-batch.ts'
 import { activeWorktreeRootOf } from './active-worktree.ts'
 import { decodeTextAs, decodeTextBytes, isWideEncoding, lastLineBreakEnd, type TextEncoding } from './text-encoding.ts'
-import { MAX_EDITABLE_BYTES, PAGE_BYTES, WRITE_BODY_GUARD_BYTES } from './editor-limits.ts'
+import { hasOverlongLine, MAX_EDITABLE_BYTES, PAGE_BYTES, WRITE_BODY_GUARD_BYTES, type EditLimitReason } from './editor-limits.ts'
 
 export { Config }
 export type { SidebarConfig, ResolvedSidebarConfig }
@@ -505,7 +505,7 @@ async function statFileForRoute(path: string): Promise<Stats> {
 export type SidebarReadResult =
   | { kind: 'text'; content: string; size: number; mtimeMs: number }
   | { kind: 'binary'; size: number; mtimeMs: number; head: string }
-  | { kind: 'too-large'; size: number; mtimeMs: number; head: string }
+  | { kind: 'too-large'; size: number; mtimeMs: number; head: string; reason: EditLimitReason }
 
 /**
  * Read one file for the editor host.
@@ -515,10 +515,17 @@ export type SidebarReadResult =
  *
  * - at or below {@link MAX_EDITABLE_BYTES}: the whole document (or the binary
  *   verdict + a 4 KiB sniff head);
- * - above it: `too-large`, carrying only the 4 KiB head. The client answers it
- *   with the read-only paged preview, and the head still lets a `detect`-based
- *   third-party viewer claim the file — which is also what keeps the binary
- *   path (images, office documents) intact for a file of any size.
+ * - above it: `too-large` (reason `size`), carrying only the 4 KiB head;
+ * - at or below it, but with a line at or above `MAX_EDITABLE_LINE_CHARS` in
+ *   the document head: also `too-large`, with reason `line` (#1165). CodeMirror
+ *   virtualizes by line, so one line of a few hundred KB is laid out in one
+ *   frame and hangs the renderer — the explicit probe is what keeps such a
+ *   document out of the edit buffer even though it passes the byte limit.
+ *
+ * Every `too-large` carries only the 4 KiB head. The client answers it with
+ * the read-only paged preview, and the head still lets a `detect`-based
+ * third-party viewer claim the file — which is also what keeps the binary
+ * path (images, office documents) intact for a file of any size.
  *
  * There is no truncation outcome any more. The old capped read handed the
  * editor a partial document it could neither trust nor save (issue #732);
@@ -564,6 +571,23 @@ async function readText(path: string): Promise<SidebarReadResult> {
         size,
         mtimeMs: info.mtimeMs,
         head: slice.toString('base64'),
+        reason: 'size',
+      }
+    }
+    // The byte limit is not the only way a document is too much for the
+    // editor: one line of a few hundred KB hangs CodeMirror's per-line
+    // virtualization (#1165). The document is already decoded here, so the
+    // probe runs on the host — the client never scans the bytes, and no
+    // CodeMirror state is ever built for the file.
+    if (hasOverlongLine(decoded.content)) {
+      return {
+        kind: 'too-large',
+        size,
+        mtimeMs: info.mtimeMs,
+        // Sniff bytes only, never the document: the same `too-large`
+        // contract as the size branch above.
+        head: slice.subarray(0, Math.min(slice.length, READ_HEAD_LIMIT)).toString('base64'),
+        reason: 'line',
       }
     }
     return { kind: 'text', content: decoded.content, size, mtimeMs: info.mtimeMs }
@@ -806,7 +830,7 @@ function buildApi(
     'fs.tree': async (payload) => {
       const { cwd } = await cwdOf(payload)
       const record = payload as { path?: unknown; exclude?: unknown }
-      const target = record.path === undefined ? cwd : await ensureWorkspacePath(cwd, requireString(payload, 'path'))
+      const target = record.path === undefined ? cwd : resolveTarget(cwd, requireString(payload, 'path'))
       // The client's explorerExclude pref rides the request (compiled here so
       // the listing and the singleton fold probe share one matcher).
       const exclude = compileExcludePatterns(record.exclude, cwd)
@@ -850,7 +874,7 @@ function buildApi(
         const homeRelative = raw === '~' || raw.startsWith('~/') || raw.startsWith('~\\')
         const requested = isAbsolute(raw) || homeRelative ? raw : `${cwd}${sep}${raw}`
         try {
-          return await listDirectory(await ensureWorkspacePath(cwd, requested), resolved.listLimit, exclude, gate)
+          return await listDirectory(resolveTarget(cwd, requested), resolved.listLimit, exclude, gate)
         } catch (error) {
           // Per-level failure: the batch itself stays a success (one unreadable
           // directory must not blank the whole tree).
@@ -878,7 +902,7 @@ function buildApi(
       // path or explicitly select a repository; missing files never change base.
       const selected = selectedRepoOf(payload)
       const base = selected === undefined ? cwd : await git.repoRoot(cwd, selected)
-      const path = await ensureWorkspacePath(base, requireString(payload, 'path'))
+      const path = resolveTarget(base, requireString(payload, 'path'))
       return await readText(path)
     },
     // One byte window of a large text file, for the read-only paged preview.
@@ -889,7 +913,7 @@ function buildApi(
       const { cwd } = await cwdOf(payload)
       const selected = selectedRepoOf(payload)
       const base = selected === undefined ? cwd : await git.repoRoot(cwd, selected)
-      const path = await ensureWorkspacePath(base, requireString(payload, 'path'))
+      const path = resolveTarget(base, requireString(payload, 'path'))
       const record = payload as { offset?: unknown } | null
       const offset = typeof record?.offset === 'number' && Number.isFinite(record.offset) && record.offset >= 0
         ? Math.floor(record.offset)
@@ -965,7 +989,7 @@ function buildApi(
     'git.diff-head': async (payload) => {
       const { cwd } = await gitCwdOf(payload)
       const repoRoot = selectedRepoOf(payload)
-      const path = await ensureWorkspacePath(cwd, await resolveGitPath(cwd, requireString(payload, 'path'), repoRoot))
+      const path = resolveTarget(cwd, await resolveGitPath(cwd, requireString(payload, 'path'), repoRoot))
       return { diff: await git.diffHead(cwd, path, repoRoot) }
     },
     'git.stage': async (payload) => {
@@ -1083,7 +1107,7 @@ function buildApi(
     'git.blame': async (payload) => {
       const { cwd } = await gitCwdOf(payload)
       const repoRoot = selectedRepoOf(payload)
-      const path = await ensureWorkspacePath(cwd, await resolveGitPath(cwd, requireString(payload, 'path'), repoRoot))
+      const path = resolveTarget(cwd, await resolveGitPath(cwd, requireString(payload, 'path'), repoRoot))
       const startLine = requireLineNumber(payload, 'startLine')
       const endLine = requireLineNumber(payload, 'endLine')
       if (endLine < startLine) throw new SidebarError('bad-request', '"endLine" must not precede "startLine"')
@@ -1254,8 +1278,8 @@ function buildApi(
       if (action === 'url') return launchExternal('url', requireString(payload, 'url'))
       throw new SidebarError('bad-request', 'action must be "reveal" or "url"')
     },
-    // Archive builds: fence the selection and hand the packing to the
-    // background task table, which runs the system's zip/tar into a temp file.
+    // Archive builds: resolve the selection lexically and hand the packing to
+    // the background task table, which runs the system's zip/tar into a temp file.
     // The tree watches it through `archive.status` and downloads the finished
     // bytes from GET /sidebar/archive?id=.
     //
@@ -1272,7 +1296,7 @@ function buildApi(
       if (paths.length === 0) throw new SidebarError('bad-request', 'paths must be a non-empty array')
       const name = typeof record?.name === 'string' ? record.name : ''
       const selected: string[] = []
-      for (const raw of paths) selected.push(await ensureWorkspacePath(cwd, raw))
+      for (const raw of paths) selected.push(resolveTarget(cwd, raw))
       return await archiveTasks.start({ sessionId, name, paths: selected })
     },
     'archive.status': (payload) =>
@@ -1439,7 +1463,35 @@ export function apply(ctx: Context, config?: SidebarConfig): void {
   const resolved = resolveSidebarConfig(config)
   // Connection owns both deployment trust and authentication; never infer or
   // bypass its policy from invocation flags or a copied trust list.
-  const fence = (req: SidebarHttpRequest): boolean => ctx.connection.requestRejection(req) === undefined
+  // DSH 0.2.2-rc.3 deprecated `requestRejection` and DSH 0.2.3 removed it, leaving
+  // `admit` (the method the old wrapper delegated to) as the only admission call.
+  // From 0.2.3 `admit` also delegates the credential check to the verifier
+  // registered under the NESTED `connection.authentication` service, and cordis
+  // refuses that read unless the caller declares the dependency. Hosts at
+  // rc.2–rc.5 have no such service (their `admit` verifies in place), so the
+  // dependency lives in a child fiber: where the service never appears the
+  // callback never runs and admission keeps using the host's own method. Never
+  // rebuild a trust list here: when no admission path is available the request
+  // fails loudly.
+  /** `admit` refuses by carrying `rejection`; nothing else counts as a refusal. */
+  const admitted = (verdict: unknown): boolean =>
+    !(verdict !== null && typeof verdict === 'object' && 'rejection' in verdict)
+  let admitThroughProvider: ((req: SidebarHttpRequest) => boolean) | undefined
+  ctx.inject(['connection.authentication'], (providerCtx) => {
+    const connection = (providerCtx as Context).connection
+    const admit = connection.admit
+    if (typeof admit !== 'function') return
+    admitThroughProvider = (req) => admitted(admit.call(connection, req))
+  })
+  const fence = (req: SidebarHttpRequest): boolean => {
+    const connection = ctx.connection
+    const requestRejection = connection.requestRejection
+    if (typeof requestRejection === 'function') return requestRejection.call(connection, req) === undefined
+    if (admitThroughProvider !== undefined) return admitThroughProvider(req)
+    const admit = connection.admit
+    if (typeof admit === 'function') return admitted(admit.call(connection, req))
+    throw new TypeError('connection exposes neither requestRejection nor admit')
+  }
   // The model-facing open-request registry: queues `sidebar_open` requests
   // per session and pushes them to connected sidebar views over the
   // `/sidebar/ws/agent-opens` socket.
@@ -1796,7 +1848,7 @@ export function apply(ctx: Context, config?: SidebarConfig): void {
 
   // ── Archive routes (zip one selection, watch it build, download it) ─────
   // The file tree's "zip and download" action is a three-step flow: POST
-  // `archive.build` fences every `path` through the SAME workspace fence as
+  // `archive.build` resolves every `path` through the same lexical resolver as
   // fs.tree / /sidebar/file and returns an id IMMEDIATELY; the system's zip
   // (or tar) packs the selection into a temp file in the background, reported
   // through `archive.status`; and GET /sidebar/archive STREAMS the finished
@@ -1855,7 +1907,7 @@ export function apply(ctx: Context, config?: SidebarConfig): void {
         // session cwd, absolute stays, `~` expands against the home (#713),
         // remote-mirror namespaces project. Pre-joining here would paste a
         // `~` target after the cwd and hide it from the resolver.
-        const path = await ensureWorkspacePath(cwd, raw)
+        const path = resolveTarget(cwd, raw)
         const info = await statFileForRoute(path)
         if (!info.isFile()) {
           throw new SidebarError('fs-error', 'not a file', 400)
@@ -1946,7 +1998,7 @@ export function apply(ctx: Context, config?: SidebarConfig): void {
         // real-path guard, with the same semantics as the media route's
         // fallback.
         const cwd = await activeWorktreeRootOf(ctx, sessionId, await sessionCwdOf(ctx, sessionId))
-        const absolute = await ensureWorkspacePath(cwd, path)
+        const absolute = resolveTarget(cwd, path)
         const info = await statFileForRoute(absolute)
         if (!info.isFile()) {
           throw new SidebarError('fs-error', 'not a file', 400)
@@ -2125,7 +2177,7 @@ async function handleFsWatchFrame(
   if (path === undefined || path === '') return
   try {
     const cwd = await activeWorktreeRootOf(ctx, sessionId, await sessionCwdOf(ctx, sessionId))
-    const dir = await ensureWorkspacePath(cwd, path)
+    const dir = resolveTarget(cwd, path)
     if (frame.op === 'unwatch') {
       watchers.remove(dir)
       return
