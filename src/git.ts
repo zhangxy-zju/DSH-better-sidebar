@@ -1232,10 +1232,48 @@ export async function push(cwd: string, selected?: string): Promise<void> {
   await runGit(await repoRoot(cwd, selected), ['push'])
 }
 
-/** Pull upstream changes into the current branch (`git pull --ff-only`).
- *  Fast-forward-only keeps a headless panel out of merge/conflict editors: a
- *  diverged branch fails with git's own message instead of opening an
- *  interactive merge, so the user resolves it in a terminal. */
+/** Fetch updates from the selected checkout's default remote. */
+export async function fetchRemote(cwd: string, selected?: string): Promise<void> {
+  const root = await repoRoot(cwd, selected)
+  if ((await runGit(root, ['remote'])).trim() === '') {
+    throw new GitCommandError('No Git remote is configured.', 'git-error', 'fetch')
+  }
+  await runGit(root, ['fetch'])
+}
+
+type PullErrorCode = 'git-pull-local-changes' | 'git-pull-untracked-files'
+  | 'git-pull-working-tree' | 'git-pull-diverged' | 'git-pull-no-upstream'
+
+/** A fast-forward refusal the client can explain in the active locale. */
+export class GitPullError extends GitCommandError {
+  constructor(override readonly code: PullErrorCode, error: GitCommandError) {
+    super(error.message, code, error.command)
+  }
+}
+
+function pullErrorCode(message: string): PullErrorCode | undefined {
+  // runGit forces the C locale. Match the headers independently because Git
+  // can report both kinds of paths in the same refusal.
+  const tracked = /^error: Your local changes to the following files would be overwritten by merge:/m.test(message)
+  const untracked = /^error: The following untracked working tree files would be overwritten by merge:/m.test(message)
+  if (tracked && untracked) return 'git-pull-working-tree'
+  if (tracked) return 'git-pull-local-changes'
+  if (untracked) return 'git-pull-untracked-files'
+  if (/^fatal: Not possible to fast-forward\b/m.test(message)) return 'git-pull-diverged'
+  if (/^There is no tracking information for the current branch\./m.test(message)) return 'git-pull-no-upstream'
+  return undefined
+}
+
+/** Only fast-forward the current branch. Keep Git's full diagnostic on failure. */
 export async function pull(cwd: string, selected?: string): Promise<void> {
-  await runGit(await repoRoot(cwd, selected), ['pull', '--ff-only'])
+  const root = await repoRoot(cwd, selected)
+  try {
+    await runGit(root, ['pull', '--ff-only'])
+  } catch (error) {
+    if (error instanceof GitCommandError) {
+      const code = pullErrorCode(error.message)
+      if (code !== undefined) throw new GitPullError(code, error)
+    }
+    throw error
+  }
 }

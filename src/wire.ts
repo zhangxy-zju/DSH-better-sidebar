@@ -8,7 +8,7 @@ import type { SidebarHttpRequest, SidebarHttpResponse } from './context-types.ts
 // Value import for the error-class branch in writeError. git.ts imports only
 // node builtins, so this introduces no cycle; wire.ts is host-half only and is
 // never reachable from the browser bundle.
-import { GitCommandError } from './git.ts'
+import { GitCommandError, GitPullError } from './git.ts'
 
 /** Machine-readable error codes of the sidebar API. */
 export type SidebarErrorCode =
@@ -157,10 +157,10 @@ export function writeError(res: SidebarHttpResponse, error: unknown): void {
   // copy the client already knows how to render; `not-repo` carries its own
   // code (409) so that path is reachable at all.
   if (error instanceof GitCommandError) {
-    const notRepo = error.code === 'not-repo'
-    writeJson(res, notRepo ? 409 : 400, {
+    const conflict = error instanceof GitPullError || error.code === 'not-repo'
+    writeJson(res, conflict ? 409 : 400, {
       ok: false,
-      error: { code: notRepo ? 'not-repo' : 'git-error', message: error.message },
+      error: { code: conflict ? error.code : 'git-error', message: error.message },
     })
     return
   }

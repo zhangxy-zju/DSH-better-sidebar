@@ -33,11 +33,12 @@ export function IconButton(props: {
   onClick(event: MouseEvent<HTMLButtonElement>): void
   size?: 'md' | 'sm'
   active?: boolean
+  menuExpanded?: boolean
   disabled?: boolean
   danger?: boolean
   className?: string | undefined
 }): ReactNode {
-  const { icon, label, title, onClick, size = 'md', active, disabled, danger } = props
+  const { icon, label, title, onClick, size = 'md', active, menuExpanded, disabled, danger } = props
   return (
     <button
       type="button"
@@ -46,7 +47,9 @@ export function IconButton(props: {
       aria-label={label}
       title={title ?? label}
       disabled={disabled}
-      aria-pressed={active}
+      aria-pressed={menuExpanded === undefined ? active : undefined}
+      aria-haspopup={menuExpanded === undefined ? undefined : 'menu'}
+      aria-expanded={menuExpanded}
       onClick={(event) => { onClick(event) }}
     >
       {icon}

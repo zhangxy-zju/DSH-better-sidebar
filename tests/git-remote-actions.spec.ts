@@ -1,8 +1,7 @@
 /**
  * The Git panel's remote routes over the real `/sidebar/api` surface:
- * `git.push` / `git.pull` against a real bare remote (fast-forward succeeds,
- * a diverged branch fails instead of opening a merge editor, a branch with no
- * upstream reports git's own message).
+ * Fetch, pull and push against a real bare remote. Fetch leaves the worktree
+ * alone, while pull integrates a fast-forward or reports the specific blocker.
  *
  * The AI commit-message suggestion that landed in the same upstream PR is NOT
  * wired from here: this branch keeps the implementation merged from
@@ -178,12 +177,14 @@ describe('git remote routes (real repository + bare origin)', () => {
       expect(result.ok).toBe(false)
       expect(result.error?.code).toBe('git-error')
       expect(result.error?.message ?? '').not.toBe('')
+      expect(await invoke(route, 'git.pull', scope)).toMatchObject({ ok: false, status: 409, error: { code: 'git-pull-no-upstream' } })
+      expect(await invoke(route, 'git.fetch', scope)).toMatchObject({ ok: false, error: { message: 'No Git remote is configured.' } })
     } finally {
       removeTree(dir)
     }
   })
 
-  it('pulls a fast-forward onto the peer\'s commit', async () => {
+  it('fetches the peer commit before a separate fast-forward pull', async () => {
     const fixture = makeRemoteFixture()
     try {
       writeFileSync(join(fixture.peer, 'b.txt'), 'from peer\n')
@@ -191,9 +192,17 @@ describe('git remote routes (real repository + bare origin)', () => {
       gitRun(fixture.peer, ['commit', '-q', '-m', 'peer work'])
       gitRun(fixture.peer, ['push', '-q', 'origin', 'main'])
 
-      gitRun(fixture.work, ['fetch', '-q', 'origin'])
       const { route } = mount()
       const scope = { sessionId: 's-pull', cwd: fixture.work }
+      const headBefore = gitRun(fixture.work, ['rev-parse', 'HEAD'])
+      writeFileSync(join(fixture.work, 'a.txt'), 'uncommitted local edit\n')
+      expect(await invoke<GitStatusResult>(route, 'git.status', scope)).toMatchObject({
+        ok: true, value: { behind: 0 },
+      })
+      expect(await invoke(route, 'git.fetch', { ...scope, worktree: fixture.work })).toMatchObject({ ok: true, value: { ok: true } })
+      expect(gitRun(fixture.work, ['rev-parse', 'HEAD'])).toBe(headBefore)
+      expect(readFileSync(join(fixture.work, 'a.txt'), 'utf8')).toBe('uncommitted local edit\n')
+      expect(() => readFileSync(join(fixture.work, 'b.txt'), 'utf8')).toThrow()
       expect(await invoke<GitStatusResult>(route, 'git.status', scope)).toMatchObject({
         ok: true, value: { upstream: 'origin/main', ahead: 0, behind: 1 },
       })
@@ -201,9 +210,41 @@ describe('git remote routes (real repository + bare origin)', () => {
 
       expect(pulled).toMatchObject({ ok: true, value: { ok: true } })
       expect(readFileSync(join(fixture.work, 'b.txt'), 'utf8')).toBe('from peer\n')
+      expect(readFileSync(join(fixture.work, 'a.txt'), 'utf8')).toBe('uncommitted local edit\n')
       expect(await invoke<GitStatusResult>(route, 'git.status', scope)).toMatchObject({
         ok: true, value: { upstream: 'origin/main', ahead: 0, behind: 0 },
       })
+    } finally {
+      removeTree(fixture.scratch)
+    }
+  })
+
+  it.each([
+    { tracked: true, untracked: false, code: 'git-pull-local-changes' },
+    { tracked: false, untracked: true, code: 'git-pull-untracked-files' },
+    { tracked: true, untracked: true, code: 'git-pull-working-tree' },
+  ])('reports $code and preserves the blocking files', async ({ tracked, untracked, code }) => {
+    const fixture = makeRemoteFixture()
+    try {
+      writeFileSync(join(fixture.peer, 'a.txt'), 'remote tracked edit\n')
+      writeFileSync(join(fixture.peer, 'new file.txt'), 'remote new file\n')
+      gitRun(fixture.peer, ['add', '-A'])
+      gitRun(fixture.peer, ['commit', '-q', '-m', 'peer work'])
+      gitRun(fixture.peer, ['push', '-q', 'origin', 'main'])
+      if (tracked) writeFileSync(join(fixture.work, 'a.txt'), 'local tracked edit\n')
+      if (untracked) writeFileSync(join(fixture.work, 'new file.txt'), 'local untracked file\n')
+      const headBefore = gitRun(fixture.work, ['rev-parse', 'HEAD'])
+      const statusBefore = gitRun(fixture.work, ['status', '--porcelain'])
+
+      const { route } = mount()
+      const failure = await invoke(route, 'git.pull', { sessionId: 's-blocked', cwd: fixture.work })
+      expect(failure).toMatchObject({ ok: false, status: 409, error: { code } })
+      if (tracked) expect(failure.error?.message).toContain('\ta.txt')
+      if (untracked) expect(failure.error?.message).toContain('\tnew file.txt')
+      expect(gitRun(fixture.work, ['rev-parse', 'HEAD'])).toBe(headBefore)
+      expect(gitRun(fixture.work, ['status', '--porcelain'])).toBe(statusBefore)
+      expect(readFileSync(join(fixture.work, 'a.txt'), 'utf8')).toBe(tracked ? 'local tracked edit\n' : 'one\n')
+      if (untracked) expect(readFileSync(join(fixture.work, 'new file.txt'), 'utf8')).toBe('local untracked file\n')
     } finally {
       removeTree(fixture.scratch)
     }
@@ -235,8 +276,7 @@ describe('git remote routes (real repository + bare origin)', () => {
 
       // --ff-only: the failure is the point. A merge here would strand a
       // headless panel inside an editor nobody can answer.
-      expect(diverged.ok).toBe(false)
-      expect(diverged.error?.code).toBe('git-error')
+      expect(diverged).toMatchObject({ ok: false, status: 409, error: { code: 'git-pull-diverged' } })
       expect(gitRun(fixture.work, ['rev-parse', 'HEAD']).trim()).toBe(headBefore)
       expect(gitRun(fixture.work, ['status', '--porcelain'])).toBe('')
       expect(() => readFileSync(join(fixture.work, '.git', 'MERGE_HEAD'), 'utf8')).toThrow()

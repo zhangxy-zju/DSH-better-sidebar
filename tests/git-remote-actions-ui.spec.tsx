@@ -1,5 +1,5 @@
 /**
- * The More Actions menu's Push / Pull affordances (the AI commit-message
+ * The More Actions menu's Fetch / Push / Pull affordances (the AI commit-message
  * suggestion is pinned by `git-suggest.spec.tsx`).
  *
  * These pin the WIRING the host routes cannot see — which args each action
@@ -16,7 +16,7 @@ import { createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'
 import { GitLens } from '../src/client/changes/GitLens.tsx'
-import { api, type GitStatusResult, type GitWorktree } from '../src/client/api.ts'
+import { api, SidebarApiError, type GitStatusResult, type GitWorktree } from '../src/client/api.ts'
 import { t } from '../src/client/locales.ts'
 
 import { setupReactAct } from './test-utils.ts'
@@ -78,6 +78,7 @@ async function selectRemoteAction(container: HTMLElement, label: string): Promis
 function errorLine(container: HTMLElement, text: string): HTMLElement | undefined {
   return [...container.querySelectorAll<HTMLElement>('[role="alert"]')]
     .find(node => (node.textContent ?? '').includes(text))
+    ?.closest<HTMLElement>('[data-kind="error"]') ?? undefined
 }
 
 beforeEach(() => {
@@ -92,6 +93,10 @@ afterEach(() => {
 describe('GitLens More Actions menu: remote actions', () => {
   it('pushes and pulls the selected checkout, reporting failures on the same status line', async () => {
     mockGit([{ path: 'src/a.ts', xy: ' M' }])
+    let completeFetch: () => void = () => { throw new Error('Fetch did not start') }
+    const fetch = vi.spyOn(api, 'gitFetch').mockImplementation(() => new Promise(resolve => {
+      completeFetch = () => { resolve({ ok: true }) }
+    }))
     const push = vi.spyOn(api, 'gitPush').mockResolvedValue({ ok: true })
     const pull = vi.spyOn(api, 'gitPull').mockRejectedValue(new Error('Not possible to fast-forward'))
 
@@ -99,6 +104,16 @@ describe('GitLens More Actions menu: remote actions', () => {
     try {
       mountGit(root)
       await flushEffects()
+
+      await selectRemoteAction(container, t('gitFetch'))
+      expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'session' }), MAIN)
+      const status = container.querySelector('[data-git-footer] [role="status"]')
+      expect(status?.textContent).toBe(t('gitFetchPending'))
+      await act(async () => { completeFetch() })
+      await flushEffects()
+      expect(status?.textContent).toBe(t('gitFetchDone'))
+      expect(pull).not.toHaveBeenCalled()
+      expect(push).not.toHaveBeenCalled()
 
       await selectRemoteAction(container, t('push'))
       expect(push).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'session' }), MAIN)
@@ -110,9 +125,16 @@ describe('GitLens More Actions menu: remote actions', () => {
       expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1)
       expect(container.querySelector('[data-git-footer]')!.contains(error!)).toBe(true)
 
-      // A screenful of git stderr keeps its height but must be dismissible
-      // instead of squatting in the docked footer.
-      const dismiss = error!.querySelector<HTMLButtonElement>(`button[aria-label="${t('dismiss')}"]`)
+      // A new pull error replaces the previous one and keeps a long path list collapsed.
+      const output = ['error: would be overwritten by merge:', ...Array.from({ length: 100 }, (_, n) => `\tpath/${n}.png`)].join('\n')
+      pull.mockRejectedValueOnce(new SidebarApiError('git-pull-working-tree', output))
+      await selectRemoteAction(container, t('pull'))
+      const blocked = errorLine(container, t('gitPullWorkingTree'))!
+      const details = blocked.querySelector<HTMLDetailsElement>('details')!
+      expect(details.open).toBe(false)
+      expect(details.querySelector('pre')?.textContent).toBe(output)
+      expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1)
+      const dismiss = blocked.querySelector<HTMLButtonElement>(`button[aria-label="${t('dismiss')}"]`)
       expect(dismiss).not.toBeNull()
       act(() => { dismiss!.click() })
       expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0)

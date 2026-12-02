@@ -1,9 +1,10 @@
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, expect, type Page } from '@playwright/test'
 import { createHostApi, dismissOnboarding, gotoPage, hostRpc, sendFirstMessage } from './host'
+import { removeTree } from '../temp-tree'
 
 /**
  * A SELECTED change row must stay an in-flow 28px band inside its own
@@ -188,5 +189,71 @@ test('a selected change row stays an in-flow band inside its group', async ({ pa
     expect(pageErrors).toEqual([])
   } finally {
     await api.dispose()
+  }
+})
+
+test('remote Git actions keep pull output compact', async ({ page }, testInfo) => {
+  const scratch = mkdtempSync(join(tmpdir(), 'sidebar-git-remotes-'))
+  const work = join(scratch, 'work')
+  const peer = join(scratch, 'peer')
+  const git = (cwd: string, ...args: string[]): string => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8' }).trim()
+  try {
+    git(scratch, 'init', '--bare', '--initial-branch=main', 'remote.git')
+    git(scratch, 'clone', 'remote.git', work)
+    writeFileSync(join(work, 'README.md'), 'base\n')
+    git(work, 'add', '.')
+    git(work, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'base')
+    git(work, 'push', '-u', 'origin', 'main')
+    git(scratch, 'clone', 'remote.git', peer)
+    writeFileSync(join(work, 'README.md'), 'local\n')
+    writeFileSync(join(peer, 'README.md'), 'remote\n')
+    for (let i = 0; i < 80; i += 1) {
+      writeFileSync(join(work, `incoming-${i}.txt`), 'local file\n')
+      writeFileSync(join(peer, `incoming-${i}.txt`), 'remote file\n')
+    }
+    git(peer, 'add', '.')
+    git(peer, '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid', 'commit', '-m', 'remote changes')
+    git(peer, 'push', 'origin', 'main')
+    const head = git(work, 'rev-parse', 'HEAD')
+
+    const api = await createHostApi()
+    try {
+      const { value: { workspace } } = await hostRpc<{ workspace: { workspaceId: string } }>(api, 'workspace.create', { path: work })
+      await hostRpc(api, 'session.create', { workspaceId: workspace.workspaceId })
+      await gotoPage(page)
+      await openGitPage(page)
+      const more = page.getByRole('button', { name: 'More Actions', exact: true })
+      const footer = page.locator('[data-git-footer]')
+      await expect(more).toHaveCSS('opacity', '1')
+      await more.click()
+      await expect(more).toHaveAttribute('aria-expanded', 'true')
+      await page.getByRole('menuitem', { name: 'Fetch remote updates', exact: true }).click()
+      await expect(footer.getByRole('status')).toHaveText('Remote updates fetched')
+      await expect(footer.getByRole('button', { name: /Sync Changes.*1↓ 0↑/ })).toBeEnabled()
+      expect(git(work, 'rev-parse', 'HEAD')).toBe(head)
+
+      await more.click()
+      await page.getByRole('menuitem', { name: 'Pull', exact: true }).click()
+      await expect(footer.getByRole('alert')).toContainText('Pull would overwrite local changes and untracked files')
+      const output = footer.locator('pre')
+      await expect(output).toBeHidden()
+      await page.screenshot({ path: testInfo.outputPath('pull-blocked.png') })
+
+      // Give the real Git lens the same height budget as a short dock.
+      await footer.evaluate(element => { element.parentElement!.style.flex = '0 0 132px' })
+      await footer.locator('summary').press('Enter')
+      await expect(output).toContainText('incoming-79.txt')
+      const notice = footer.locator('[data-kind="error"]')
+      await expect.poll(() => notice.evaluate(element => element.scrollHeight > element.clientHeight)).toBe(true)
+      await expect.poll(() => footer.evaluate(element => element.previousElementSibling!.clientHeight)).toBeGreaterThanOrEqual(28)
+      await expect(footer.getByRole('button', { name: /Sync Changes/ })).toBeVisible()
+      expect(readFileSync(join(work, 'README.md'), 'utf8')).toBe('local\n')
+      expect(readFileSync(join(work, 'incoming-79.txt'), 'utf8')).toBe('local file\n')
+      expect(git(work, 'rev-parse', 'HEAD')).toBe(head)
+    } finally {
+      await api.dispose()
+    }
+  } finally {
+    removeTree(scratch)
   }
 })

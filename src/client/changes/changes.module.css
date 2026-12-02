@@ -63,6 +63,7 @@
   display: flex;
   flex-direction: column;
   padding-top: 6px;
+  container-type: size;
 }
 
 /* The inner scroll body: the change groups + the history. It owns both scroll
@@ -87,9 +88,10 @@
 
 .scmHeader { display: flex; align-items: center; min-height: 28px; padding: 0 6px; }
 .scmDisclosure { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; min-height: 28px; padding: 0; border: none; background: transparent; color: var(--dsw-alias-label-primary); font: var(--dsw-font-xxs-strong-12); text-align: left; cursor: pointer; }
-.scmActions { display: flex; align-items: center; gap: 2px; opacity: 0; }
-.scmHeader:hover .scmActions, .scmHeader:focus-within .scmActions { opacity: 1; }
-@media (hover: none) { .scmActions { opacity: 1; } }
+.scmActions { display: flex; align-items: center; gap: 2px; }
+.scmActions .scmHoverAction { opacity: 0; }
+.scmHeader:hover .scmHoverAction, .scmHeader:focus-within .scmHoverAction { opacity: 1; }
+@media (hover: none) { .scmActions .scmHoverAction { opacity: 1; } }
 
 /* Child repositories of a workspace container: every view in this panel is
    pinned to ONE root, so the switcher is the only surface that says the others
@@ -187,11 +189,26 @@
 .gitFooter { flex: none; min-width: 0; position: sticky; bottom: 0; border-top: 1px solid var(--dsw-alias-border-l1); background: var(--dsw-alias-bg-base); }
 .footerRow { display: flex; align-items: center; min-width: 0; min-height: 28px; }
 
-/* A failed remote op reports above the branch row and git's stderr can be long:
-   it keeps its own height (never truncated) but gets a dismiss control instead
-   of living in the docked footer until the next action. */
-.actionError { display: flex; align-items: flex-start; gap: 6px; white-space: normal; }
-.actionErrorText { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* Keep long Git output in a scrollable disclosure above the branch row. */
+.actionFeedback {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  white-space: normal;
+  max-block-size: 12rem;
+  /* Leave room for the branch controls and at least one change row. */
+  max-block-size: min(12rem, max(24px, calc(100cqh - 56px)));
+  overflow: auto;
+}
+.actionFeedbackText { flex: 1; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.actionDetails { margin-block-start: 4px; }
+.actionDetails summary { cursor: pointer; }
+.actionDetails pre {
+  margin: 4px 0 0;
+  white-space: pre-wrap;
+  font: var(--dsw-font-xxxs-11);
+  color: var(--dsw-alias-label-secondary);
+}
 .branchMenu { display: flex; flex: 1; min-width: 0; }
 .branchButton, .syncButton { display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 28px; padding: 3px 8px; border: none; background: transparent; color: var(--dsw-alias-label-secondary); font: var(--dsw-font-xxxs-11); cursor: pointer; }
 .branchButton { flex: 1; text-align: left; }
@@ -729,7 +746,8 @@
    the tree rows carry their own). */
 .opRow:focus-visible, .scmDisclosure:focus-visible,
 .branchButton:focus-visible, .syncButton:focus-visible, .suggestButton:focus-visible,
-.select:focus-visible, .dragHandle:focus-visible {
+.select:focus-visible, .dragHandle:focus-visible,
+.actionDetails summary:focus-visible, .actionDetails pre:focus-visible {
   outline: 2px solid var(--dsw-alias-interactive-bg-hover-accent);
   outline-offset: -1px;
 }

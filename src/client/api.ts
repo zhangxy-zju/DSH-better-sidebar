@@ -510,6 +510,9 @@ export const api = {
     call<{ ok: true }>('git.unstage', gitPayload(scope, worktree, { ...(path !== undefined ? { path } : {}) })),
   gitCommit: (scope: SessionScope, message: string, worktree?: string) =>
     call<{ ok: true }>('git.commit', gitPayload(scope, worktree, { message })),
+  /** Fetch remote updates for the selected checkout without integrating them. */
+  gitFetch: (scope: SessionScope, worktree?: string) =>
+    call<{ ok: true }>('git.fetch', gitPayload(scope, worktree, {})),
   /** Push the selected checkout's branch to its upstream; git's own failure
    *  message (no upstream, auth, non-fast-forward) crosses the wire as-is. */
   gitPush: (scope: SessionScope, worktree?: string) =>
