@@ -10,7 +10,7 @@
 - 官方基底为 [`dsh-better-sidebar 0.33.0`](https://github.com/omdsh-dev/DSH-better-sidebar/releases/tag/v0.33.0)。
 - 本地补丁版本为 `0.33.0-reveal.1`，保留文件精确定位、防重复滚动、子 Agent 模型标识和任务页空闲停刷。
 - 安装源码位于 `/Users/mumu/Documents/Work/ADA/work-summary/ADA_WorkSpace/operations/dsh-better-sidebar`。
-- 个人补丁统一集成到 `feat/reveal-current-file-0321`，包括 `v0.33.0` 升级和后续 Git 功能。换机时按 `work-summary` 记录的子模块提交恢复。 [个人集成分支](https://github.com/zhangxy-zju/DSH-better-sidebar/tree/feat/reveal-current-file-0321)
+- 个人补丁统一集成到 `personal/integration`，包括 `v0.33.0` 升级和后续 Git 功能。换机时按 `work-summary` 记录的子模块提交恢复。 [个人集成分支](https://github.com/zhangxy-zju/DSH-better-sidebar/tree/personal/integration)
 - 本目录保留独立的 Git checkout。`node_modules/` 存放开发依赖，`lib/` 存放构建输出。
 
 ## 换机恢复
@@ -109,7 +109,7 @@ lsof -nP -iTCP:3080 -sTCP:LISTEN
 ## 升级与维护
 
 - 如需上游更新，先读取新版本的发布说明/兼容要求，以新版本源码为基础重新应用本功能的小 patch。不要用 `npm latest` 覆盖后仍声称定位补丁存在。
-- 个人补丁从 `origin/feat/reveal-current-file-0321` 的最新提交开独立功能或修复分支。验证通过后合回固定集成分支并推送个人 fork，再更新父仓子模块指针。 [分支规则](AGENTS.md#ada_workspace-个人补丁)
+- 个人补丁从 `origin/personal/integration` 的最新提交开独立功能或修复分支。验证通过后合回固定集成分支并推送个人 fork，再更新父仓子模块指针。 [分支规则](AGENTS.md#ada_workspace-个人补丁)
 - 向原作者仓库贡献时需单独授权，并按仓库的上游贡献流程执行。
 - 原生编辑器调速器通过 `native/tab-adapter` 维护每-tab 展开的目录和 reveal，在 `TreePanel` 对本次点击清搜索，`FileTree` 只锁定实际出现的目标行；循环、选中与滚动一个版本。修改时不要退回到“先选祖先路径以蒙混 reveal”。
 - 此文档仅针对插件和恢复，不涉及业务 CR 合入、线上部署或换 model 凭据。模型/API 密钥按原来各自安全约定恢复，绝不写进这里。

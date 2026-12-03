@@ -17,7 +17,7 @@
 
 ### ADA_WorkSpace 个人补丁
 
-- `zhangxy-zju/DSH-better-sidebar` 的 `feat/reveal-current-file-0321` 是固定集成分支，也是 `work-summary` 子模块配置跟踪的分支。
+- `zhangxy-zju/DSH-better-sidebar` 的 `personal/integration` 是固定集成分支，也是 `work-summary` 子模块配置跟踪的分支。
 - 每个功能或修复先获取该分支的最新远端提交，再从它创建独立的 `feat/*` 或 `fix/*` 工作树。按本文件门禁验证后，在干净的集成检出中合回，优先快进合并，并将集成分支推送到个人 fork。
 - 推送插件后，在 `work-summary` 更新 `ADA_WorkSpace/operations/dsh-better-sidebar` 的子模块指针到已推送的集成提交。工作区恢复时使用父仓记录的提交。
 
