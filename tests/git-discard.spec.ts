@@ -109,9 +109,11 @@ describe('discard routes preserve files outside the exact destructive scope', ()
       symlinkSync(root, alias, 'dir')
       const name = '--测试 [1] alias.txt'
       writeFileSync(join(root, name), 'untracked\n')
-      expect(await invoke(api, 'git.discard-untracked', {
+      const response = await invoke(api, 'git.discard-untracked', {
         sessionId: 's-alias', cwd: root, repoRoot: root, path: join(alias, name),
-      })).toMatchObject({ ok: true, value: { ok: true } })
+      })
+      expect(response.ok, JSON.stringify(response.error)).toBe(true)
+      expect(response).toMatchObject({ ok: true, value: { ok: true } })
       expect(existsSync(join(root, name))).toBe(false)
       expect(readFileSync(join(root, 'dir', 'base.txt'), 'utf8')).toBe('base\n')
     } finally {
