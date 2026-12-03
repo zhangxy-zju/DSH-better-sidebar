@@ -13,7 +13,15 @@
 
 ---
 
-## 0. 分支模型：`dev` 集成 / `main` 只收发版
+## 0. 分支模型
+
+### ADA_WorkSpace 个人补丁
+
+- `zhangxy-zju/DSH-better-sidebar` 的 `feat/reveal-current-file-0321` 是固定集成分支，也是 `work-summary` 子模块配置跟踪的分支。
+- 每个功能或修复先获取该分支的最新远端提交，再从它创建独立的 `feat/*` 或 `fix/*` 工作树。按本文件门禁验证后，在干净的集成检出中合回，优先快进合并，并将集成分支推送到个人 fork。
+- 推送插件后，在 `work-summary` 更新 `ADA_WorkSpace/operations/dsh-better-sidebar` 的子模块指针到已推送的集成提交。工作区恢复时使用父仓记录的提交。
+
+### 上游贡献与发版
 
 - 功能与修复先进 `dev`：`feat|fix|chore|docs|test/*` 从 `dev` 切出、合回 `dev`；回填贡献者 PR 沿用对方分支名。
 - **不要用 `dev/` 前缀命名分支**：本地已有 `refs/heads/dev`，`dev/x` 会撞 ref（`cannot lock ref`）。
@@ -25,7 +33,7 @@
 ## 1. 硬约束
 
 - **禁止修改 DSH 源码**（官方 checkout `~/.dsh/source/current` 零写入）。缺能力时用宿主现成的只读 / 公开 API 或插件自有路由；做不到先说明取舍。
-- **非文档改动必须走分支并合入 `dev`**：外部贡献者走 `gh pr create` + review；维护者整合贡献者 PR 时优先把对方分支 rebase 到最新 `dev` 后 `git merge --ff-only`（保留作者并让贡献提交进入 first-parent），只有无法 rebase / 必须保留合并关系时才用 `--no-ff`，并在 merge message 与发布 note 中写明贡献者；每批都要跑门禁。
+- **非文档改动必须走功能或修复分支，按第 0 节合入对应集成分支。** 上游外部贡献走 `gh pr create` 和 review。维护者整合上游贡献者 PR 时优先将分支 rebase 到最新 `dev` 后快进合并，保留作者和 first-parent 历史。必须保留合并关系时使用 `--no-ff`，并在 merge message 和发布说明中署名。每批都要跑门禁。
 - **挂载只走 `cordis.patch.yml` + profile 机制**：插件作为独立包被 profile 引用，不反向侵入 DSH。
 - **市场受管安装约束**：`dependencies` / `peerDependencies` / `optionalDependencies` 不得出现 `cordis`；`scripts` 不得含 `preinstall` / `install` / `postinstall` / `prepare`（tests/market-manifest.spec.ts 守护）。
 
