@@ -305,6 +305,7 @@ const FileRow = memo(function FileRow(props: {
   onPreview: (node: ChangeFile, staged: boolean) => void
   onContextMenu: (event: MouseEvent, node: ChangeFile, staged: boolean) => void
   onToggleStage: (path: string, staged: boolean) => void
+  onDiscard: (node: ChangeFile, staged: boolean) => void
 }): ReactNode {
   const { row: node, staged, busy, selected } = props
   const action = staged ? t('unstage') : t('stage')
@@ -327,6 +328,9 @@ const FileRow = memo(function FileRow(props: {
             poll that answered different numbers re-renders this row with them. */}
         <LineCounts counts={node.counts} />
       </button>
+      {!busy && !staged && node.status.tone !== 'conflict' && <IconButton size="sm" className={css.rowAction} danger
+        label={t('discard')} icon={<IconTrashOutlineRegular size={12} />}
+        onClick={() => { props.onDiscard(node, staged) }} />}
       <IconButton
         size="sm"
         className={css.rowAction}
@@ -355,6 +359,7 @@ const DirRow = memo(function DirRow(props: {
   merge: boolean
   onToggle: (key: string) => void
   onToggleStage: (path: string, staged: boolean, merge?: boolean) => void
+  onDiscard: (path: string) => void
 }): ReactNode {
   const { row: node, staged, open, busy, merge } = props
   const key = `${merge ? 'm' : staged ? 's' : 'u'}:${node.path}`
@@ -376,6 +381,9 @@ const DirRow = memo(function DirRow(props: {
         <span className={css.rowIcon} aria-hidden="true">{props.folderGlyph(node.path, open)}</span>
         <span className={css.dirName}>{node.name}</span>
       </button>
+      {!busy && !merge && !staged && <IconButton size="sm" className={css.rowAction} danger
+        label={t('discard')} icon={<IconTrashOutlineRegular size={12} />}
+        onClick={() => { props.onDiscard(node.path) }} />}
       <IconButton
         size="sm"
         className={css.rowAction}
@@ -837,6 +845,33 @@ export function GitLens(props: GitLensProps) {
 
   const stageAll = (staged: boolean, merge = false): void => { stageEntry(undefined, staged, merge) }
 
+  const discardPaths = (path: string | undefined, untrackedOnly: boolean): void => {
+    const rows = unstagedEntries.filter(entry => path === undefined || entry.path === path || entry.path.startsWith(`${path}/`))
+    const tracked = rows.filter(entry => entry.xy !== '??').map(entry => entry.path)
+    if (busy || suggesting || mergeEntries.length > 0) return
+    const pureUntracked = tracked.length === 0 && rows.length > 0
+    const cleanPaths = new Set(rows.filter(entry => entry.xy === '??').map(entry => entry.path))
+    const untracked = (untrackedOnly || pureUntracked) && cleanPaths.size > 0
+    const gitScope = gitScopeNow()
+    const target = selectedWorktree
+    runConfirmed({
+      title: t('discardTitle'),
+      description: pureUntracked && path !== undefined ? t('discardUntrackedDesc', { path })
+        : path === undefined || untracked ? t('discardAllDesc') : t('discardDesc', { path }),
+      confirmLabel: t('discard'),
+      onConfirm: async () => {
+        for (const file of tracked) await api.gitDiscard(gitScope, file, target)
+        if (untracked) {
+          for (const folder of cleanPaths) await api.gitDiscardUntracked(gitScope, folder, target)
+        }
+        if (pureUntracked && selectedRef?.kind === 'worktree'
+          && (path === undefined || selectedRef.path === path || selectedRef.path.startsWith(`${path}/`))) {
+          clearGitPreview.current?.()
+        }
+      },
+    })
+  }
+
   const commit = (): void => {
     const message = commitMsg.trim()
     if (!canCommit || actionLock.current) return
@@ -1076,6 +1111,7 @@ export function GitLens(props: GitLensProps) {
   const rowActions = useRef({
     preview: (_node: ChangeFile, _staged: boolean): void => { /* replaced below */ },
     stage: (_path: string, _staged: boolean, _merge?: boolean): void => { /* replaced below */ },
+    discard: (_path: string, _untracked: boolean): void => { /* replaced below */ },
   })
   useEffect(() => {
     rowActions.current = {
@@ -1083,6 +1119,7 @@ export function GitLens(props: GitLensProps) {
         onPreview(worktreeRefOf(node.path, isUntrackedStatus(node.status), staged, chosenPathRef.current, repoRootRef.current))
       },
       stage: (path, staged, merge) => { stageEntry(path, staged, merge) },
+      discard: (path, untracked) => { discardPaths(path, untracked) },
     }
   })
 
@@ -1092,6 +1129,12 @@ export function GitLens(props: GitLensProps) {
   }, [])
   const stagePath = useCallback((path: string, staged: boolean, merge = false): void => {
     rowActions.current.stage(path, staged, merge)
+  }, [])
+  const discardFile = useCallback((node: ChangeFile): void => {
+    rowActions.current.discard(node.path, isUntrackedStatus(node.status))
+  }, [])
+  const discardDirectory = useCallback((path: string): void => {
+    rowActions.current.discard(path, false)
   }, [])
   const openRowMenu = useCallback((event: MouseEvent, node: ChangeFile, staged: boolean): void => {
     event.preventDefault()
@@ -1112,6 +1155,7 @@ export function GitLens(props: GitLensProps) {
       onPreview={previewFile}
       onContextMenu={openRowMenu}
       onToggleStage={stagePath}
+      onDiscard={discardFile}
     />
   )
 
@@ -1121,7 +1165,8 @@ export function GitLens(props: GitLensProps) {
     return (
       <div key={`dir:${key}`}>
         <DirRow row={node} depth={depth} folderGlyph={folderGlyph} staged={staged}
-          open={open} busy={busy || suggesting} merge={merge} onToggle={toggleDir} onToggleStage={stagePath} />
+          open={open} busy={busy || suggesting} merge={merge} onToggle={toggleDir} onToggleStage={stagePath}
+          onDiscard={discardDirectory} />
         {open && node.children.map(child => child.kind === 'dir'
           ? renderDir(child, staged, merge, depth + 1) : renderFile(child, staged, depth + 1))}
       </div>
@@ -1147,6 +1192,9 @@ export function GitLens(props: GitLensProps) {
             {label}
             {totals !== undefined && totals.files > 0 && <PlusMinus additions={totals.additions} deletions={totals.deletions} note="group" />}
           </button>
+          {!busy && !suggesting && !staged && !merge && <IconButton className={css.headerAction} size="sm" danger
+            label={t('discard')} icon={<IconTrashOutlineRegular size={12} />}
+            onClick={() => { discardPaths(undefined, true) }} />}
           <IconButton className={css.headerAction} size="sm" disabled={busy || suggesting}
             label={staged ? t('unstageAll') : t('stageAll')}
             icon={staged ? MINUS_ICON : <IconPlusOutlineRegular size={12} />}
@@ -1357,7 +1405,7 @@ export function GitLens(props: GitLensProps) {
           fileMenu?.staged === true
             ? { id: 'stage', label: t('unstage'), icon: <IconTrashOutlineRegular size={14} /> }
             : { id: 'stage', label: t('stage'), icon: <IconPlusOutlineRegular size={14} /> },
-          ...(fileMenu !== null && !fileMenu.untracked
+          ...(fileMenu !== null && !fileMenu.staged
             ? [{ id: 'discard', label: t('discard'), icon: <IconTrashOutlineRegular size={14} />, danger: true }]
             : []),
           { type: 'separator', id: 'sep1' },
@@ -1380,12 +1428,7 @@ export function GitLens(props: GitLensProps) {
             return
           }
           if (id === 'discard') {
-            runConfirmed({
-              title: t('discardTitle'),
-              description: t('discardDesc', { path: target.path }),
-              confirmLabel: t('discard'),
-              onConfirm: () => api.gitDiscard(gitScopeNow(), target.path, selectedWorktree),
-            })
+            discardPaths(target.path, target.untracked && !target.staged)
             return
           }
           if (id === 'relative') {

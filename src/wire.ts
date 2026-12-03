@@ -23,6 +23,7 @@ export type SidebarErrorCode =
   | 'fs-conflict'
   | 'git-error'
   | 'git-hunk-stale'
+  | 'git-discard-stale'
   | 'graph-stale'
   | 'graph-limit'
   | 'graph-no-upstream'

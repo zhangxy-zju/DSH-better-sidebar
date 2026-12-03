@@ -506,6 +506,12 @@ export const api = {
     call<{ diff: string; hunkSnapshot?: string }>('git.diff', gitPayload(scope, worktree, {
       ...(path !== undefined ? { path, includeHunks: true } : {}), staged,
     }), signal),
+  /** Undo a hunk of the working file. The displayed snapshot excludes newer edits. */
+  gitDiscardHunk: (scope: SessionScope, path: string, hunkSnapshot: string, hunkIndex: number, worktree?: string) =>
+    call<{ ok: true }>('git.apply-hunk', gitPayload(scope, worktree, { path, staged: false, discard: true, hunkSnapshot, hunkIndex })),
+  /** Permanently remove untracked files at the selected path. */
+  gitDiscardUntracked: (scope: SessionScope, path: string, worktree?: string) =>
+    call<{ ok: true }>('git.discard-untracked', gitPayload(scope, worktree, { path })),
   /** Apply a hunk from the displayed single-file diff to the index. */
   gitApplyHunk: (scope: SessionScope, path: string, staged: boolean, hunkSnapshot: string, hunkIndex: number, worktree?: string) =>
     call<{ ok: true }>('git.apply-hunk', gitPayload(scope, worktree, { path, staged, hunkSnapshot, hunkIndex })),

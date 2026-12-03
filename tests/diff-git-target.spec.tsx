@@ -287,6 +287,43 @@ describe('useGitDiffTarget through the dedicated diff tab (DiffTab)', () => {
     }
   })
 
+  it('asks before discarding a hunk and only sends the confirmed displayed patch', async () => {
+    const read = vi.spyOn(api, 'gitDiff')
+      .mockResolvedValueOnce({ diff: TWO_GAP_PATCH, hunkSnapshot: 'first-snapshot' })
+      .mockResolvedValue({ diff: '' })
+    const discard = vi.spyOn(api, 'gitDiscardHunk').mockResolvedValue({ ok: true })
+    const mounted = renderRoot(createElement(DiffTab, {
+      scope: SCOPE,
+      diff: { kind: 'worktree', path: 'src/a.ts', staged: false, worktree: '/linked', repoRoot: '/p' },
+    }))
+    const buttons = () => [...mounted.container.querySelectorAll<HTMLButtonElement>(`button[aria-label="${t('discardHunk')}"]`)]
+    try {
+      await flushEffects()
+      expect(buttons()).toHaveLength(3)
+      expect([...mounted.container.querySelectorAll('button')].filter(button => button.textContent === t('stageHunk'))).toHaveLength(3)
+      await act(async () => { buttons()[1]!.click() })
+      await flushEffects()
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t('discardHunkDesc'))
+      const cancel = [...document.querySelectorAll('button')].find(button => button.textContent === t('cancel'))!
+      await act(async () => { cancel.click() })
+      await flushEffects()
+      expect(discard).not.toHaveBeenCalled()
+      expect(read).toHaveBeenCalledTimes(1)
+
+      await act(async () => { buttons()[1]!.click() })
+      await flushEffects()
+      const confirm = [...document.querySelectorAll('button')].find(button => button.textContent === t('discardHunk'))!
+      await act(async () => { confirm.click() })
+      await flushEffects()
+      expect(discard).toHaveBeenCalledExactlyOnceWith({ ...SCOPE, repoRoot: '/p' }, 'src/a.ts', 'first-snapshot', 1, '/linked')
+      expect(read).toHaveBeenCalledTimes(3)
+      expect(mounted.container.querySelector('[role="status"]')?.textContent).toBe(t('gitHunkDiscarded'))
+      expect(document.activeElement).toBe(mounted.container.querySelector('[role="group"]'))
+    } finally {
+      mounted.unmount()
+    }
+  })
+
   it('fetches each side of a file ONCE for two sibling fold expansions', async () => {
     vi.spyOn(api, 'gitDiff').mockResolvedValue({ diff: TWO_GAP_PATCH })
     const show = vi.spyOn(api, 'gitShow').mockResolvedValue({ content: CONTENT })

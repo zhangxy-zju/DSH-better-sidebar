@@ -6,6 +6,7 @@
 
 ### 0.33.0-reveal.1 (local)
 
+- **Discard Git changes by hunk, file, or directory.** The working-tree diff offers a confirmed discard action for a selected hunk. File, directory and Changes-group actions restore unstaged edits and can explicitly delete untracked files without clearing the index or unrelated edits.
 - **Stage individual hunks and preview upstream commits.** Stage or unstage a hunk from a working tree diff. Use Incoming and Outgoing in the commit graph to review commits and their file changes on either side of the upstream comparison.
 - **Fetch remote updates from Git.** Use More Actions to fetch and refresh the incoming and outgoing counts. When local changes, untracked files, divergent history, or a missing upstream blocks a pull, the sidebar explains what to do. Expand Git output for the full diagnostic.
 - **The Tasks page pauses periodic refresh when the conversation tree is idle.** It loads activity and workflows on open, resumes refreshing when the main agent or a child starts working, and refreshes once more when the tree settles. Background workflows keep updating until they finish. The Refresh button can reload the page data on demand.

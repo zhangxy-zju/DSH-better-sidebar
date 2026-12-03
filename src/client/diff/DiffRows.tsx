@@ -10,6 +10,8 @@
  * toggle like any fold).
  */
 import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import { IconTrashOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives'
+import { IconButton } from '../ui/index.ts'
 import { t } from '../locales.ts'
 import { coalesceInline, diffInline, MIN_FOLD, type DiffRow, type DiffSegment, type FoldSegment, type InlineDiff } from './rows.ts'
 import { hasBlockComment, isColored, scanLine, type CodeToken, type TokenType } from './highlight.ts'
@@ -130,10 +132,11 @@ export interface DiffRowsProps {
    *  unemitted gaps without a resolver — stay non-expandable markers. */
   resolveFold?: (segment: FoldSegment) => Promise<readonly DiffRow[]>
   hunkAction?: DiffHunkAction
+  discardAction?: DiffHunkAction
 }
 
 /** One file's diff rows: fold chips between hunks, highlighted code rows. */
-export function DiffRows({ segments, lang, resolveFold, hunkAction }: DiffRowsProps) {
+export function DiffRows({ segments, lang, resolveFold, hunkAction, discardAction }: DiffRowsProps) {
   // Long diff lines fold to one ellipsized row; the set holds expanded row keys.
   const [expandedLines, setExpandedLines] = useState<ReadonlySet<string>>(new Set())
   // Hunk-fold segments expanded by index; default collapsed.
@@ -235,10 +238,13 @@ export function DiffRows({ segments, lang, resolveFold, hunkAction }: DiffRowsPr
       renderedRows += rows.length
       return (
         <div key={`hunk-${String(segIndex)}`}>
-          {hunkAction !== undefined && !capped && rows.length > 0 && (
+          {(hunkAction ?? discardAction) !== undefined && !capped && rows.length > 0 && (
             <div className={css.hunkTools}>
-              <button type="button" className={css.hunkAction} disabled={hunkAction.busy}
-                onClick={event => { hunkAction.apply(indexInPatch, event.detail === 0) }}>{hunkAction.label}</button>
+              {hunkAction !== undefined && <button type="button" className={css.hunkAction} disabled={hunkAction.busy}
+                onClick={event => { hunkAction.apply(indexInPatch, event.detail === 0) }}>{hunkAction.label}</button>}
+              {discardAction !== undefined && <IconButton size="sm" danger icon={<IconTrashOutlineRegular size={13} />}
+                label={discardAction.label} disabled={discardAction.busy}
+                onClick={event => { discardAction.apply(indexInPatch, event.detail === 0) }} />}
             </div>
           )}
           {rows.map((row, index) => renderDiffRow(row, `${segIndex}-${String(index)}`))}

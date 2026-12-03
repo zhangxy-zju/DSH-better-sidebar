@@ -16,6 +16,7 @@ import type { SessionScope } from './api.ts'
 import type { SidebarDiffRef } from './state.ts'
 import { DiffFiles } from './diff/DiffFiles.tsx'
 import { useGitDiffTarget } from './diff/use-git-diff.ts'
+import { useHunkDiscardConfirmation } from './diff/use-hunk-discard.tsx'
 import { t } from './locales.ts'
 import { baseName, resolveSidebarPath } from './paths.ts'
 import css from './sidebar.module.css'
@@ -23,8 +24,9 @@ import css from './sidebar.module.css'
 export function DiffTab(props: { scope: SessionScope; diff: SidebarDiffRef }) {
   const { scope, diff } = props
   const header = useRef<HTMLDivElement>(null)
-  const { loading, error, diffText, untracked, refresh, resolveFold, hunkAction, hunkError, hunkStatus } =
-    useGitDiffTarget(diff, scope, () => { header.current?.focus() })
+  const confirmation = useHunkDiscardConfirmation(diff)
+  const { loading, error, diffText, untracked, refresh, resolveFold, hunkAction, discardHunk, hunkError, hunkStatus } =
+    useGitDiffTarget(diff, scope, () => { header.current?.focus() }, confirmation.confirm)
   const root = diff.worktree ?? diff.repoRoot
   const shortRoot = root === undefined ? '' : baseName(root)
   const title = diff.kind === 'worktree' ? diff.path : `${diff.hash} ${diff.subject}`
@@ -53,12 +55,13 @@ export function DiffTab(props: { scope: SessionScope; diff: SidebarDiffRef }) {
         <>
           {untracked !== undefined
             ? <DiffFiles diff="" untrackedPath={diff.kind === 'worktree' ? diff.path : ''} untrackedContent={untracked} />
-            : <DiffFiles diff={diffText} resolveFold={resolveFold} hunkAction={hunkAction} />}
+            : <DiffFiles diff={diffText} resolveFold={resolveFold} hunkAction={hunkAction} discardHunk={discardHunk} />}
           {diffText === '' && untracked === undefined && (
             <div className={css.gitEmpty}>{t('diffEmpty')}</div>
           )}
         </>
       )}
+      {confirmation.dialog}
     </div>
   )
 }

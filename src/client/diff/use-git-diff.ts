@@ -37,6 +37,7 @@ export interface GitDiffTarget {
   /** The displayed side after falling back from an empty staged or unstaged diff. */
   displayedStaged: boolean | undefined
   hunkAction: DiffHunkAction | undefined
+  discardHunk?: (index: number, keyboard: boolean) => void
   hunkError: string | null
   hunkStatus: string | null
 }
@@ -60,7 +61,12 @@ interface LoadedDiff {
  * Load one git diff target (worktree change or commit patch) and expose its
  * on-demand fold expansion. `ref === null` keeps every value inert.
  */
-export function useGitDiffTarget(ref: SidebarDiffRef | null, scope: SessionScope, focusAction?: () => void): GitDiffTarget {
+export function useGitDiffTarget(
+  ref: SidebarDiffRef | null,
+  scope: SessionScope,
+  focusAction?: () => void,
+  confirmDiscard?: () => Promise<boolean>,
+): GitDiffTarget {
   const [tick, setTick] = useState(0)
   const [result, setResult] = useState<LoadedDiff | null>(null)
   const [hunkBusy, setHunkBusy] = useState(false)
@@ -187,25 +193,28 @@ export function useGitDiffTarget(ref: SidebarDiffRef | null, scope: SessionScope
     setTick(value => value + 1)
   }, [])
 
-  const applyHunk = async (index: number, keyboard: boolean): Promise<void> => {
-    if (ref?.kind !== 'worktree' || loaded?.hunkSnapshot === undefined || loaded.staged === undefined
-      || latestTarget.current !== target || hunkLock.current) return
+  const mutateHunk = async (
+    args: { ref: SidebarDiffRef & { kind: 'worktree' }; snapshot: string; staged: boolean; index: number; discard: boolean },
+    keyboard: boolean,
+  ): Promise<void> => {
+    if (hunkLock.current || latestTarget.current !== target) return
     hunkLock.current = true
     if (keyboard) focusAction?.()
     setHunkBusy(true)
     setHunkFeedback({ target, kind: 'status', message: t('loading') })
     try {
-      await api.gitApplyHunk(gitScope, ref.path, loaded.staged, loaded.hunkSnapshot, index, ref.worktree)
+      if (args.discard) await api.gitDiscardHunk(gitScope, args.ref.path, args.snapshot, args.index, args.ref.worktree)
+      else await api.gitApplyHunk(gitScope, args.ref.path, args.staged, args.snapshot, args.index, args.ref.worktree)
       invalidateGitStatus(sessionId)
       if (latestTarget.current === target) {
-        setHunkFeedback({ target, kind: 'status', message: t(loaded.staged ? 'gitHunkUnstaged' : 'gitHunkStaged') })
+        setHunkFeedback({ target, kind: 'status', message: t(args.discard ? 'gitHunkDiscarded' : args.staged ? 'gitHunkUnstaged' : 'gitHunkStaged') })
         setTick(value => value + 1)
       }
     } catch (reason) {
       if (latestTarget.current !== target) return
       const stale = reason instanceof SidebarApiError && reason.code === 'git-hunk-stale'
       const message = stale ? t('gitHunkStale')
-        : `${t('gitHunkFailed')}. ${reason instanceof Error ? reason.message : String(reason)}`
+        : `${t(args.discard ? 'gitHunkDiscardFailed' : 'gitHunkFailed')}. ${reason instanceof Error ? reason.message : String(reason)}`
       setHunkFeedback({ target, kind: 'error', message })
       if (stale) {
         invalidateGitStatus(sessionId)
@@ -215,6 +224,22 @@ export function useGitDiffTarget(ref: SidebarDiffRef | null, scope: SessionScope
       hunkLock.current = false
       if (latestTarget.current !== null) setHunkBusy(false)
     }
+  }
+
+  const discardHunk = async (index: number, keyboard: boolean): Promise<void> => {
+    if (ref?.kind !== 'worktree' || effectiveStaged !== false || loaded?.hunkSnapshot === undefined
+      || hunkLock.current || latestTarget.current !== target) return
+    // Cancel must stop here. Otherwise the finally block could release the
+    // operation lock while a confirmed destructive action is still running.
+    if (confirmDiscard !== undefined && !await confirmDiscard()) return
+    await mutateHunk({ ref, snapshot: loaded.hunkSnapshot, staged: false, index, discard: true }, keyboard)
+  }
+
+  const applyHunk = async (index: number, keyboard: boolean): Promise<void> => {
+    if (ref?.kind !== 'worktree' || effectiveStaged === undefined || hunkLock.current
+      || loaded?.hunkSnapshot === undefined || loaded.staged !== effectiveStaged
+      || latestTarget.current !== target) return
+    await mutateHunk({ ref, snapshot: loaded.hunkSnapshot, staged: loaded.staged, index, discard: false }, keyboard)
   }
   const hunkAction: DiffHunkAction | undefined = ref?.kind === 'worktree' && loaded?.hunkSnapshot !== undefined && effectiveStaged !== undefined
     ? { label: t(effectiveStaged ? 'unstageHunk' : 'stageHunk'), busy: hunkBusy, apply: (index, keyboard) => { void applyHunk(index, keyboard) } }
@@ -230,6 +255,9 @@ export function useGitDiffTarget(ref: SidebarDiffRef | null, scope: SessionScope
     resolveFold,
     displayedStaged: effectiveStaged,
     hunkAction,
+    ...(ref?.kind === 'worktree' && effectiveStaged === false && loaded?.hunkSnapshot !== undefined
+      ? { discardHunk: (index: number, keyboard: boolean) => { void discardHunk(index, keyboard) } }
+      : {}),
     hunkError: feedback?.kind === 'error' ? feedback.message : null,
     hunkStatus: feedback?.kind === 'status' ? feedback.message : null,
   }

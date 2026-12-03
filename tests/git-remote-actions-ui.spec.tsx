@@ -37,7 +37,7 @@ function mockGit(entries: Array<{ path: string; xy: string }>): void {
   })
 }
 
-function mountGit(root: Root): void {
+function mountGit(root: Root, onClearPreview?: () => void): void {
   act(() => {
     root.render(createElement(GitLens, {
       scope: { sessionId: 'session', cwd: MAIN },
@@ -45,6 +45,7 @@ function mountGit(root: Root): void {
       onPreview: () => {},
       selectedRef: null,
       visible: true,
+      onClearPreview,
     }))
   })
 }
@@ -138,6 +139,48 @@ describe('GitLens More Actions menu: remote actions', () => {
       expect(dismiss).not.toBeNull()
       act(() => { dismiss!.click() })
       expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0)
+    } finally {
+      act(() => { root.unmount() })
+      container.remove()
+    }
+  })
+
+  it('confirms before discarding mixed directories and untracked files', async () => {
+    mockGit([{ path: 'src/a.ts', xy: ' M' }, { path: 'new/file.txt', xy: '??' }])
+    const tracked = vi.spyOn(api, 'gitDiscard').mockResolvedValue({ ok: true })
+    const untracked = vi.spyOn(api, 'gitDiscardUntracked').mockResolvedValue({ ok: true })
+    const clearPreview = vi.fn()
+    const { container, root } = makeRoot()
+    const actions = (scope: ParentNode) => [...scope.querySelectorAll<HTMLButtonElement>(`button[aria-label="${t('discard')}"]`)]
+    const confirm = () => [...document.querySelectorAll('button')].find(button => button.textContent === t('discard'))!
+    const cancel = () => [...document.querySelectorAll('button')].find(button => button.textContent === t('cancel'))!
+    try {
+      mountGit(root, clearPreview)
+      await flushEffects()
+      const group = container.querySelector('[data-group="unstaged"]')!
+      const header = group.querySelector('[data-count="2"]')!.parentElement!
+      await act(async () => { actions(header)[0]!.click() })
+      await flushEffects()
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t('discardAllDesc'))
+      await act(async () => { cancel().click() })
+      await flushEffects()
+      expect(tracked).not.toHaveBeenCalled()
+      expect(untracked).not.toHaveBeenCalled()
+
+      await act(async () => { actions(header)[0]!.click() })
+      await act(async () => { confirm().click() })
+      await flushEffects()
+      expect(tracked).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'session' }), 'src/a.ts', MAIN)
+      expect(untracked).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'session' }), 'new/file.txt', MAIN)
+
+      const file = group.querySelector('[data-row="new/file.txt"]')!
+      await act(async () => { actions(file)[0]!.click() })
+      await flushEffects()
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t('discardUntrackedDesc', { path: 'new/file.txt' }))
+      await act(async () => { confirm().click() })
+      await flushEffects()
+      expect(untracked).toHaveBeenNthCalledWith(2, expect.objectContaining({ sessionId: 'session' }), 'new/file.txt', MAIN)
+      expect(clearPreview).toHaveBeenCalled()
     } finally {
       act(() => { root.unmount() })
       container.remove()

@@ -41,6 +41,8 @@ import { createArchiveTasks, respondArchiveDownload, type ArchiveTasks } from '.
 import * as git from './git.ts'
 import { gitGraph, gitHistory, type GitGraphOptions, type GitHistoryOptions } from './git-graph.ts'
 import { applyDiffHunk, readHunkDiff } from './git-hunks.ts'
+import { discardDiffHunk } from './git-hunk-discard.ts'
+import { discardUntracked } from './git-discard.ts'
 import { SettingsConflictError } from '@deepseek-ai/dsh-settings'
 import { AgentOpenRegistry, registerOpenTool, type AgentOpenRequest } from './agent-opens.ts'
 import { buildSubagentLiveApi, type SidebarSubagentLiveRoutes } from './subagent-live-route.ts'
@@ -986,16 +988,20 @@ function buildApi(
       return { diff: await git.diff(cwd, path, staged, repoRoot) }
     },
     'git.apply-hunk': async (payload) => {
-      const record = payload as { staged?: unknown; hunkIndex?: unknown } | null
-      if (typeof record?.staged !== 'boolean' || typeof record.hunkIndex !== 'number') {
-        throw new SidebarError('bad-request', 'expected a staged flag and a hunk index')
+      const record = payload as { staged?: unknown; hunkIndex?: unknown; discard?: unknown } | null
+      if (typeof record?.staged !== 'boolean' || typeof record.hunkIndex !== 'number'
+        || !Number.isSafeInteger(record.hunkIndex) || record.hunkIndex < 0
+        || (record.discard !== undefined && record.discard !== true)
+        || (record.discard === true && record.staged)) {
+        throw new SidebarError('bad-request', 'expected a revision, a hunk index, and an optional working-tree discard flag')
       }
       const { cwd } = await gitCwdOf(payload)
       const repoRoot = selectedRepoOf(payload)
       const path = await resolveStatusPath(cwd, requireString(payload, 'path'), repoRoot)
       const snapshot = requireString(payload, 'hunkSnapshot')
       try {
-        await applyDiffHunk(cwd, path, record.staged, snapshot, record.hunkIndex, repoRoot)
+        if (record.discard === true) await discardDiffHunk(cwd, path, snapshot, record.hunkIndex, repoRoot)
+        else await applyDiffHunk(cwd, path, record.staged, snapshot, record.hunkIndex, repoRoot)
       } catch (error) {
         if (error instanceof git.GitCommandError && (error.code === 'git-hunk-stale' || error.code === 'bad-request')) {
           throw new SidebarError(error.code, error.message, error.code === 'git-hunk-stale' ? 409 : 400)
@@ -1100,6 +1106,20 @@ function buildApi(
       const { cwd } = await gitCwdOf(payload)
       const repoRoot = selectedRepoOf(payload)
       await git.discard(cwd, await resolveStatusPath(cwd, requireString(payload, 'path'), repoRoot), repoRoot)
+      return { ok: true }
+    },
+    'git.discard-untracked': async (payload) => {
+      const { cwd } = await gitCwdOf(payload)
+      const selected = selectedRepoOf(payload)
+      const path = await resolveStatusPath(cwd, requireString(payload, 'path'), selected)
+      try {
+        await discardUntracked(cwd, path, selected)
+      } catch (error) {
+        if (error instanceof git.GitCommandError && error.code === 'git-discard-stale') {
+          throw new SidebarError('git-discard-stale', error.message, 409)
+        }
+        throw error
+      }
       return { ok: true }
     },
     'git.revert': async (payload) => {

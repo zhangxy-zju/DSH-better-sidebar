@@ -81,16 +81,17 @@ export interface DiffFilesProps {
   resolveFold?: (file: DiffFile, segment: FoldSegment) => Promise<readonly DiffRow[]>
   /** Actions are scoped to the one file whose patch the host verified. */
   hunkAction?: DiffHunkAction
+  discardHunk?: DiffHunkAction['apply']
 }
 
-export function DiffFiles({ diff, parsed: provided, untrackedPath, untrackedContent, resolveFold, hunkAction }: DiffFilesProps) {
+export function DiffFiles({ diff, parsed: provided, untrackedPath, untrackedContent, resolveFold, hunkAction, discardHunk }: DiffFilesProps) {
   const parsed = useMemo(() => {
     if (untrackedPath !== undefined) {
       return { files: [untrackedFile(untrackedPath, untrackedContent ?? '')] }
     }
     return provided ?? parseUnifiedDiff(diff)
   }, [provided, diff, untrackedPath, untrackedContent])
-  const canStage = hunkAction !== undefined && parsed.files.length === 1 && untrackedPath === undefined
+  const canStage = (hunkAction !== undefined || discardHunk !== undefined) && parsed.files.length === 1 && untrackedPath === undefined
   const [expandedFiles, setExpandedFiles] = useState<Set<number>>(() => defaultExpandedFiles(parsed.files, canStage))
   useEffect(() => { setExpandedFiles(defaultExpandedFiles(parsed.files, canStage)) }, [parsed, canStage])
 
@@ -160,7 +161,10 @@ export function DiffFiles({ diff, parsed: provided, untrackedPath, untrackedCont
         {expandable && fileExpanded && (
           <DiffRows segments={segments} lang={langOfPath(to)}
             resolveFold={resolveFold !== undefined ? (segment) => loadFold(file, segment) : undefined}
-            hunkAction={canStage ? hunkAction : undefined} />
+            hunkAction={canStage ? hunkAction : undefined}
+            discardAction={canStage && discardHunk !== undefined
+              ? { label: t('discardHunk'), busy: hunkAction?.busy ?? false, apply: discardHunk }
+              : undefined} />
         )}
       </div>
     )

@@ -39,6 +39,7 @@ import { DiffFiles } from '../diff/DiffFiles.tsx'
 import { langOfPath } from '../diff/highlight.ts'
 import { buildDiffSegments, diffLines, diffStats, parseUnifiedDiff, unifiedSegments, type DiffRow } from '../diff/rows.ts'
 import { useGitDiffTarget } from '../diff/use-git-diff.ts'
+import { useHunkDiscardConfirmation } from '../diff/use-hunk-discard.tsx'
 import { parseReadContent, parseReadLines, type FileOp } from './ops.ts'
 import { redactText } from '../redact.ts'
 import { createMarkdownPathImages } from '../markdown-images.ts'
@@ -264,8 +265,9 @@ export function DiffPane({ target, ctx, scope, height, onHeightCommit, onClose, 
    *  content view, and the only one carrying a `path`). */
   const gitWorktree = gitRef !== null && gitRef.kind === 'worktree' ? gitRef : null
   const diffHead = useRef<HTMLDivElement>(null)
-  const { loading, error, diffText, untracked, refresh, resolveFold, displayedStaged, hunkAction, hunkError, hunkStatus } =
-    useGitDiffTarget(gitRef, scope, () => { diffHead.current?.focus() })
+  const confirmation = useHunkDiscardConfirmation(target)
+  const { loading, error, diffText, untracked, refresh, resolveFold, displayedStaged, hunkAction, discardHunk, hunkError, hunkStatus } =
+    useGitDiffTarget(gitRef, scope, () => { diffHead.current?.focus() }, confirmation.confirm)
   /** The host's "open / reveal outside the GUI" capability. Probed once per
    *  pane: a desktop-less deployment hides the two exits instead of offering
    *  dead buttons. */
@@ -612,7 +614,7 @@ export function DiffPane({ target, ctx, scope, height, onHeightCommit, onClose, 
             )
   )
 
-  return (
+  return (<>
     <div className={css.diffPane} style={{ height: paneHeight }}>
       {handle}
       {strip}
@@ -747,6 +749,7 @@ export function DiffPane({ target, ctx, scope, height, onHeightCommit, onClose, 
                           parsed={untracked === undefined ? gitParsed ?? undefined : undefined}
                           resolveFold={resolveFold}
                           hunkAction={hunkAction}
+                          discardHunk={discardHunk}
                           untrackedPath={untracked !== undefined && target.ref.kind === 'worktree' ? target.ref.path : undefined}
                           untrackedContent={untracked}
                         />
@@ -758,5 +761,6 @@ export function DiffPane({ target, ctx, scope, height, onHeightCommit, onClose, 
                   ))
         : (bodies?.[active] ?? <PaneEmpty text={t('changesNoContent')} />)}
     </div>
-  )
+    {confirmation.dialog}
+  </>)
 }

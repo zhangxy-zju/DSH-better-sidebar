@@ -25,7 +25,7 @@ function staleHunk(message = 'The Git hunk has changed. Refresh the diff and try
   return new GitCommandError(message, 'git-hunk-stale', 'apply --cached')
 }
 
-function repoRelativePath(root: string, path: string): string {
+export function repoRelativePath(root: string, path: string): string {
   if (typeof path !== 'string' || path === '' || path.includes('\0') || Buffer.from(path).toString('utf8') !== path) {
     throw badRequest('A Git hunk requires a file path.')
   }

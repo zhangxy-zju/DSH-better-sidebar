@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { applyDiffHunk, readHunkDiff } from '../src/git-hunks.ts'
+import { discardDiffHunk } from '../src/git-hunk-discard.ts'
 import { removeTree } from './temp-tree.ts'
 
 const FILE = 'tracked.txt'
@@ -87,6 +88,32 @@ describe('Git hunk application', () => {
     expect(git(['show', `:${FILE}`])).toBe(FIRST)
     expect(readFileSync(join(repo, FILE), 'utf8')).toBe(worktreeOnly)
     expect(git(['ls-files', '--stage', '--', other])).toBe(otherEntry)
+  })
+
+  it('discards only the selected working-tree hunk and keeps the index and other edits', async () => {
+    commitBase({ [FILE]: BASE, 'other.txt': 'base\n' })
+    write('other.txt', 'staged\n')
+    git(['add', '--', 'other.txt'])
+    const otherIndex = git(['ls-files', '--stage', '--', 'other.txt'])
+    write(FILE, SECOND)
+    git(['add', '--', FILE])
+    const staged = await snapshot(FILE, true)
+    write(FILE, BOTH)
+    const before = await snapshot(FILE, false)
+    const indexBefore = git(['ls-files', '--stage', '--', FILE])
+
+    await discardDiffHunk(repo, FILE, before.hunkSnapshot, 0)
+    expect(readFileSync(join(repo, FILE), 'utf8')).toBe(SECOND)
+    expect(git(['show', `:${FILE}`])).toBe(SECOND)
+    expect(git(['ls-files', '--stage', '--', FILE])).toBe(indexBefore)
+    expect(git(['ls-files', '--stage', '--', 'other.txt'])).toBe(otherIndex)
+    expect((await readHunkDiff(repo, FILE, true)).diff).toBe(staged.diff)
+    expect((await readHunkDiff(repo, FILE, false)).hunkSnapshot).toBeUndefined()
+
+    // A different edit after taking the snapshot blocks the destructive action.
+    write(FILE, FIRST)
+    await expect(discardDiffHunk(repo, FILE, before.hunkSnapshot, 1)).rejects.toMatchObject({ code: 'git-hunk-stale' })
+    expect(readFileSync(join(repo, FILE), 'utf8')).toBe(FIRST)
   })
 
   it('rejects a stale snapshot when either displayed side changes outside the selected hunk', async () => {
@@ -178,6 +205,12 @@ describe('Git hunk application', () => {
     await applyDiffHunk(repo, FILE, true, staged.hunkSnapshot, 1)
     expect(git(['show', `:${FILE}`])).toBe(first)
     expect(readFileSync(join(repo, FILE), 'utf8')).toBe(both)
+    const changed = base.replace('Line 40\r\n', 'Other change\r\n')
+    write(FILE, changed)
+    const discarded = await snapshot(FILE, false)
+    await discardDiffHunk(repo, FILE, discarded.hunkSnapshot, 0)
+    expect(readFileSync(join(repo, FILE), 'utf8')).toBe(first.replace('Line 40\r\n', 'Other change\r\n'))
+    expect(git(['show', `:${FILE}`])).toBe(first)
   })
 
   it.each([
@@ -191,6 +224,10 @@ describe('Git hunk application', () => {
     await applyDiffHunk(repo, FILE, true, (await snapshot(FILE, true)).hunkSnapshot, 0)
     expect(git(['show', `:${FILE}`])).toBe(before)
     expect(readFileSync(join(repo, FILE), 'utf8')).toBe(after)
+    const discarded = await snapshot(FILE, false)
+    await discardDiffHunk(repo, FILE, discarded.hunkSnapshot, 0)
+    expect(git(['show', `:${FILE}`])).toBe(before)
+    expect(readFileSync(join(repo, FILE), 'utf8')).toBe(before)
   })
 })
 

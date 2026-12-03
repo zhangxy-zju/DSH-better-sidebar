@@ -132,7 +132,7 @@ it('keeps directory/all actions inside their group, including Merge directory fo
     expect(rows).toHaveLength(7)
     for (const directory of view.container.querySelectorAll('[data-dir]')) expect(directory.closest('[data-row]')!.querySelector('[data-count]')).toBeNull()
     for (const row of rows) {
-      const action = row.querySelector<HTMLButtonElement>(':scope > button[aria-label]')!
+      const action = [...row.querySelectorAll<HTMLButtonElement>(':scope > button[aria-label]')].find(button => /unstage|stage/i.test(button.ariaLabel ?? ''))!
       expect(row.lastElementChild).toBe(action)
       expect(action.querySelector('svg')!.getAttribute('width')).toBe('12')
       expect(action.querySelector('svg')!.getAttribute('height')).toBe('12')
