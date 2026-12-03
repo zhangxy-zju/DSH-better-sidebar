@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, expect } from '@playwright/test'
 import { createHostApi, gotoPage, hostRpc } from './host'
+import { openGitPage } from './git-layout.e2e.ts'
 import { removeTree } from '../temp-tree'
 
 /** Real host + real package + real Git: file/directory discard never becomes
@@ -35,14 +36,13 @@ test('Git confirms hunk discard and preserves staged, unrelated and ignored file
       const { value: { workspace } } = await hostRpc<{ workspace: { workspaceId: string } }>(api, 'workspace.create', { path: work })
       await hostRpc(api, 'session.create', { workspaceId: workspace.workspaceId })
       await gotoPage(page)
-      await page.getByRole('tab', { name: 'Changes', exact: true }).click()
-      const changes = page.locator('[data-scm-section="changes"]')
-      await changes.getByRole('tab', { name: 'Git', exact: true }).click()
+      await openGitPage(page)
       const pane = page.locator('[class*="diffPane"]')
       const codeRow = page.locator('[data-group="unstaged"] [data-path="code.ts"]')
       await codeRow.click()
       const discard = pane.getByRole('button', { name: 'Discard this hunk', exact: true })
       await expect(discard).toHaveCount(2)
+      await page.screenshot({ path: testInfo.outputPath('hunk-discard-actions.png') })
       await discard.nth(0).click()
       await expect(page.getByRole('dialog')).toContainText('Discard selected hunk')
       await page.getByRole('dialog').getByRole('button', { name: 'Cancel', exact: true }).click()
@@ -67,7 +67,7 @@ test('Git confirms hunk discard and preserves staged, unrelated and ignored file
       await dir.getByRole('button', { name: 'Discard changes', exact: true }).click()
       const confirmDir = page.getByRole('dialog').getByRole('button', { name: 'Discard changes', exact: true })
       await expect(confirmDir).toBeVisible()
-      await pane.screenshot({ path: testInfo.outputPath('directory-discard-confirm.png') })
+      await page.screenshot({ path: testInfo.outputPath('directory-discard-confirm.png') })
       expect(readFileSync(join(work, 'draft', 'scratch.ts'), 'utf8')).toBe('scratch\n')
       await confirmDir.click()
       await expect(page.locator('[data-group="unstaged"] [data-path="draft/scratch.ts"]')).toHaveCount(0)
