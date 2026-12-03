@@ -146,7 +146,7 @@ describe('GitLens More Actions menu: remote actions', () => {
   })
 
   it('confirms before discarding mixed directories and untracked files', async () => {
-    mockGit([{ path: 'src/a.ts', xy: ' M' }, { path: 'new/file.txt', xy: '??' }])
+    mockGit([{ path: 'src/a.ts', xy: ' M' }, { path: 'src/new.txt', xy: '??' }, { path: 'new/file.txt', xy: '??' }])
     const tracked = vi.spyOn(api, 'gitDiscard').mockResolvedValue({ ok: true })
     const untracked = vi.spyOn(api, 'gitDiscardUntracked').mockResolvedValue({ ok: true })
     const clearPreview = vi.fn()
@@ -158,20 +158,20 @@ describe('GitLens More Actions menu: remote actions', () => {
       mountGit(root, clearPreview)
       await flushEffects()
       const group = container.querySelector('[data-group="unstaged"]')!
-      const header = group.querySelector('[data-count="2"]')!.parentElement!
-      await act(async () => { actions(header)[0]!.click() })
+      const directory = group.querySelector('[data-row="src"]')!
+      await act(async () => { actions(directory)[0]!.click() })
       await flushEffects()
-      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t('discardAllDesc'))
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t('discardUntrackedDesc', { path: 'src' }))
       await act(async () => { cancel().click() })
       await flushEffects()
       expect(tracked).not.toHaveBeenCalled()
       expect(untracked).not.toHaveBeenCalled()
 
-      await act(async () => { actions(header)[0]!.click() })
+      await act(async () => { actions(directory)[0]!.click() })
       await act(async () => { confirm().click() })
       await flushEffects()
       expect(tracked).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'session' }), 'src/a.ts', MAIN)
-      expect(untracked).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'session' }), 'new/file.txt', MAIN)
+      expect(untracked).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'session' }), 'src/new.txt', MAIN)
 
       const file = group.querySelector('[data-row="new/file.txt"]')!
       await act(async () => { actions(file)[0]!.click() })

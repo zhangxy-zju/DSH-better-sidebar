@@ -116,6 +116,17 @@ describe('Git hunk application', () => {
     expect(readFileSync(join(repo, FILE), 'utf8')).toBe(FIRST)
   })
 
+  it('preserves the final newline state of an unselected hunk', async () => {
+    commitBase({ [FILE]: BASE })
+    const withoutFinalNewline = FIRST.slice(0, -1)
+    write(FILE, withoutFinalNewline)
+    const before = await snapshot(FILE, false)
+    expect(before.diff.match(/^@@ /gm)).toHaveLength(2)
+    await discardDiffHunk(repo, FILE, before.hunkSnapshot, 0)
+    expect(readFileSync(join(repo, FILE), 'utf8')).toBe(BASE.slice(0, -1))
+    expect(git(['show', `:${FILE}`])).toBe(BASE)
+  })
+
   it('rejects a stale snapshot when either displayed side changes outside the selected hunk', async () => {
     commitBase({ [FILE]: BASE })
     write(FILE, FIRST)

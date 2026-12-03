@@ -1,32 +1,36 @@
+import { constants } from 'node:fs'
 import { createHash, randomUUID } from 'node:crypto'
-import { isUtf8 } from 'node:buffer'
-import { copyFile, lstat, readFile, rename, unlink, writeFile } from 'node:fs/promises'
+import { copyFile, lstat, readFile, realpath, rename, unlink, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { GitCommandError, literalPathspec, repoRoot, runGitRaw } from './git.ts'
 import { readHunkDiff, repoRelativePath } from './git-hunks.ts'
 
-interface Coordinates { at: number; count: number }
-
-function stale(message = 'The working file changed. Review the refreshed diff and try again.'): GitCommandError {
-  return new GitCommandError(message, 'git-hunk-stale', 'discard hunk')
+function stale(): GitCommandError {
+  return new GitCommandError('The working file changed. Review the refreshed diff and try again.', 'git-hunk-stale', 'discard hunk')
 }
+
 function gitOid(bytes: Buffer, algorithm: 'sha1' | 'sha256'): string {
-  const hash = createHash(algorithm)
-  hash.update(`blob ${bytes.length}\0`)
-  hash.update(bytes)
-  return hash.digest('hex')
-}
-function range(start: string | undefined, count: string | undefined): Coordinates {
-  if (start === undefined) throw stale()
-  const n = count === undefined ? 1 : Number(count)
-  const first = Number(start)
-  if (!Number.isSafeInteger(first) || first < 0 || !Number.isSafeInteger(n) || n < 0) throw stale()
-  return { at: n === 0 ? first : first - 1, count: n }
+  return createHash(algorithm).update(`blob ${bytes.length}\0`).update(bytes).digest('hex')
 }
 
-/** Compose a full-text result from the INDEX, reapplying only the unselected
- *  parts of the checked working-tree patch. This avoids Git apply's ambiguous
- *  use of an existing staged difference as the patch/context identity. */
+/** Locate a unified diff range over the physical blob, retaining each line's
+ * terminator. A zero-line range starts after the numbered line. */
+function byteRange(bytes: Buffer, start: string, count = '1'): [number, number] {
+  const length = Number(count)
+  const first = Number(start) - (length === 0 ? 0 : 1)
+  let offset = 0
+  let begin = 0
+  for (let line = 0; line < first + length; line += 1) {
+    if (line === first) begin = offset
+    if (offset >= bytes.length) throw stale()
+    const newline = bytes.indexOf(10, offset)
+    offset = newline === -1 ? bytes.length : newline + 1
+  }
+  return [length === 0 ? offset : begin, offset]
+}
+
+/** Restore only the selected range from the index. Both sides must still
+ * match the displayed Git blob IDs before the working file can be replaced. */
 export async function discardDiffHunk(
   cwd: string,
   path: string,
@@ -34,88 +38,46 @@ export async function discardDiffHunk(
   hunkIndex: number,
   selected?: string,
 ): Promise<void> {
-  if (!Number.isSafeInteger(hunkIndex) || hunkIndex < 0) {
-    throw new GitCommandError('Invalid hunk index.', 'bad-request', 'discard hunk')
+  const identity = /^([0-9a-f]{40}|[0-9a-f]{64})\.\.([0-9a-f]{40}|[0-9a-f]{64}) (100644|100755)$/.exec(hunkSnapshot)
+  if (identity === null || !Number.isSafeInteger(hunkIndex) || hunkIndex < 0) {
+    throw new GitCommandError('Invalid Git hunk selection.', 'bad-request', 'discard hunk')
   }
+  const [, oldOid, newOid, mode] = identity
   const root = await repoRoot(cwd, selected)
   const relative = repoRelativePath(root, path)
-  const patch = await readHunkDiff(root, join(root, relative), false, root)
+  const patch = await readHunkDiff(root, relative, false, root)
   if (patch.hunkSnapshot !== hunkSnapshot) throw stale()
-  const identity = /^([0-9a-f]{40}|[a-f0-9]{64})\.\.([0-9a-f]{40}|[a-f0-9]{64}) (100644|100755)$/.exec(hunkSnapshot)
-  if (identity === null) throw new GitCommandError('Invalid Git snapshot.', 'bad-request', 'discard hunk')
-  const oldOid = identity[1]!
-  const newOid = identity[2]!
-  const mode = identity[3]!
-  const indexedBuffer = (await runGitRaw(root, [...literalPathspec(relative), 'show', `:${relative}`])).stdout
-  const absolute = join(root, relative)
-  const file = await lstat(absolute)
-  const currentBuffer = await readFile(absolute)
-  const algorithm = oldOid.length === 64 ? 'sha256' : 'sha1'
-  if (!isUtf8(indexedBuffer) || !isUtf8(currentBuffer) || !file.isFile() || file.isSymbolicLink()
-    || gitOid(indexedBuffer, algorithm) !== oldOid || gitOid(currentBuffer, algorithm) !== newOid) throw stale()
-  const indexed = indexedBuffer.toString('utf8').split('\n')
-  const current = currentBuffer.toString('utf8').split('\n')
-  const all = patch.diff.split('\n')
-  if (all.pop() !== '') throw stale()
-  const headings: Array<{ start: number; end: number; old: Coordinates; next: Coordinates }> = []
-  for (let at = 4; at < all.length; at += 1) {
-    if (!all[at]!.startsWith('@@ ')) continue
-    const m = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(all[at]!)
-    const end = all.findIndex((line, index) => index > at && line.startsWith('@@ '))
-    if (m === null) throw stale()
-    headings.push({ start: at + 1, end: end === -1 ? all.length : end, old: range(m[1], m[2]), next: range(m[3], m[4]) })
-  }
-  if (hunkIndex >= headings.length) throw new GitCommandError('Invalid hunk index.', 'bad-request', 'discard hunk')
+  const header = [...patch.diff.matchAll(/^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/gm)][hunkIndex]
+  if (header === undefined) throw new GitCommandError('Invalid Git hunk index.', 'bad-request', 'discard hunk')
 
-  let oldAt = 0
-  const composed: string[] = []
-  let endNewline = indexedBuffer.length > 0 && indexedBuffer[indexedBuffer.length - 1] === 10
-  for (const [index, hunk] of headings.entries()) {
-    const oldRows: string[] = []
-    const newRows: string[] = []
-    for (let at = hunk.start; at < hunk.end; at += 1) {
-      const line = all[at]!
-      if (line.startsWith(' ')) {
-        oldRows.push(line.slice(1))
-        newRows.push(line.slice(1))
-      } else if (line.startsWith('-')) oldRows.push(line.slice(1))
-      else if (line.startsWith('+')) newRows.push(line.slice(1))
-      else if (line !== '\\ No newline at end of file') throw stale()
-    }
-    if (oldRows.length !== hunk.old.count || newRows.length !== hunk.next.count) throw stale()
-    if (indexed.slice(hunk.old.at, hunk.old.at + hunk.old.count).some((row, i) => row !== oldRows[i])
-      || current.slice(hunk.next.at, hunk.next.at + hunk.next.count).some((row, i) => row !== newRows[i])) throw stale()
-    composed.push(...indexed.slice(oldAt, hunk.old.at))
-    if (index === hunkIndex) {
-      composed.push(...indexed.slice(hunk.old.at, hunk.old.at + hunk.old.count))
-      if (hunk.old.at + hunk.old.count >= indexed.length - (indexed.at(-1) === '' ? 1 : 0)) {
-        endNewline = indexedBuffer.length > 0 && indexedBuffer[indexedBuffer.length - 1] === 10
-      }
-    } else {
-      composed.push(...current.slice(hunk.next.at, hunk.next.at + hunk.next.count))
-      if (hunk.next.at + hunk.next.count >= current.length - (current.at(-1) === '' ? 1 : 0)) {
-        endNewline = currentBuffer.length > 0 && currentBuffer[currentBuffer.length - 1] === 10
-      }
-    }
-    oldAt = hunk.old.at + hunk.old.count
+  const absolute = join(root, relative)
+  const parent = dirname(absolute)
+  const canonicalRoot = await realpath(root)
+  const canonicalParent = await realpath(parent)
+  if (canonicalParent !== dirname(join(canonicalRoot, relative))) throw stale()
+  const file = await lstat(absolute)
+  if (!file.isFile()) throw stale()
+  const { stdout: indexed } = await runGitRaw(root, ['cat-file', 'blob', oldOid!])
+  const current = await readFile(absolute)
+  const algorithm = oldOid!.length === 64 ? 'sha256' : 'sha1'
+  if (gitOid(indexed, algorithm) !== oldOid || gitOid(current, algorithm) !== newOid) {
+    throw new GitCommandError('Git applies content conversion to this file. Use the file-level discard action.', 'git-error', 'discard hunk')
   }
-  composed.push(...indexed.slice(oldAt))
-  if (!await matchesIndex(root, relative, oldOid, mode)) throw stale()
-  let restored = composed.join('\n')
-  if (endNewline && restored !== '' && !restored.endsWith('\n')) restored += '\n'
-  const buffer = headings.length === 1 ? indexedBuffer : Buffer.from(restored, 'utf8')
-  const temporary = join(dirname(absolute), `.better-sidebar-discard-${randomUUID()}`)
+  const [oldStart, oldEnd] = byteRange(indexed, header[1]!, header[2])
+  const [newStart, newEnd] = byteRange(current, header[3]!, header[4])
+  const restored = Buffer.concat([current.subarray(0, newStart), indexed.subarray(oldStart, oldEnd), current.subarray(newEnd)])
+
+  const temporary = join(parent, `.better-sidebar-discard-${randomUUID()}`)
+  await copyFile(absolute, temporary, constants.COPYFILE_EXCL)
   try {
-    await copyFile(absolute, temporary)
-    await writeFile(temporary, buffer)
-    if (!(await readFile(absolute)).equals(currentBuffer) || !await matchesIndex(root, relative, oldOid, mode)) throw stale()
+    await writeFile(temporary, restored)
+    const currentIndex = await runGitRaw(root, [...literalPathspec(relative), 'ls-files', '--stage', '-v', '-z', '--', relative])
+    if (!currentIndex.stdout.equals(Buffer.from(`H ${mode} ${oldOid} 0\t${relative}\0`))) throw stale()
+    const latest = await lstat(absolute)
+    if (!latest.isFile() || latest.ino !== file.ino || latest.dev !== file.dev || latest.mode !== file.mode
+      || !(await readFile(absolute)).equals(current) || await realpath(parent) !== canonicalParent) throw stale()
     await rename(temporary, absolute)
   } finally {
     await unlink(temporary).catch(() => {})
   }
-}
-
-async function matchesIndex(root: string, relative: string, oid: string, mode: string): Promise<boolean> {
-  const { stdout } = await runGitRaw(root, [...literalPathspec(relative), 'ls-files', '--stage', '-v', '-z', '--', relative])
-  return stdout.equals(Buffer.from(`H ${mode} ${oid} 0\t${relative}\0`))
 }
