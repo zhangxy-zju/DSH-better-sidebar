@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, expect, type Page } from '@playwright/test'
-import { createHostApi, dismissOnboarding, gotoPage, hostRpc, sendFirstMessage } from './host'
+import { openGitPage } from './git-navigation.ts'
+import { createHostApi, gotoPage, hostRpc } from './host'
 import { removeTree } from '../temp-tree'
 
 /**
@@ -119,16 +120,7 @@ function rowGeometryProblems(page: Page, expected: SelectedRow | null): Promise<
 
 /** Open the Git guide entry and wait for the SCM body (never the control twice:
  *  the expand control is gone once the sidebar is open). */
-export async function openGitPage(page: Page): Promise<void> {
-  await expect(page.locator('[data-dsh-better-sidebar]')).toBeAttached({ timeout: 90_000 })
-  // On a fresh profile the Get started dialog can appear after the welcome card closes.
-  await dismissOnboarding(page).catch(() => dismissOnboarding(page))
-  await sendFirstMessage(page)
-  await page.locator('[data-sidebar-right-expand]').first().click()
-  await page.locator('[data-sidebar-right-guide-entry="git"]').click()
-  await expect(page.locator('[data-scm-section="changes"]')).toBeVisible({ timeout: 30_000 })
-}
-
+/** Git navigation is shared with the discard flow in git-navigation.ts. */
 /** Select one band's file row and return the reasons the rendered result is wrong. */
 async function selectRow(page: Page, target: SelectedRow): Promise<{ widthBefore: number; widthAfter: number }> {
   const row = page.locator(`[data-group="${target.group}"] [data-row="${target.path}"]`)

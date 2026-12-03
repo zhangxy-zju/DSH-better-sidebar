@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, expect } from '@playwright/test'
 import { createHostApi, gotoPage, hostRpc } from './host'
-import { openGitPage } from './git-layout.e2e.ts'
+import { openGitPage } from './git-navigation.ts'
 import { removeTree } from '../temp-tree'
 
 /** Real host + real package + real Git: file/directory discard never becomes
