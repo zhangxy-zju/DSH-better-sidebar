@@ -41,6 +41,7 @@
  * palette. This module carries no color literal (`tests/theme.spec.ts`).
  */
 import { FitAddon } from '@xterm/addon-fit'
+import { WebglAddon } from '@xterm/addon-webgl'
 import { Terminal } from '@xterm/xterm'
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore, type ReactNode } from 'react'
 import '@xterm/xterm/css/xterm.css'
@@ -48,7 +49,7 @@ import type { Context } from '../../shared/context-types.ts'
 import type { SessionScope } from '../shell/api.ts'
 import type { SidebarTab } from '../shell/state.ts'
 import { t } from '../locales/index.ts'
-import { isDarkScheme, subscribeColorScheme } from '../shell/theme.ts'
+import { colorAlpha, isDarkScheme, subscribeColorScheme } from '../shell/theme.ts'
 import {
   bottomTerminalContentId, nextTerminalMeta, terminalInstanceOf, terminalRunOf, webTerminals,
   type HostTerminalEnvironment, type HostTerminalView, type HostTerminalViewState,
@@ -266,21 +267,52 @@ function TerminalScreen({ model, state, visible, scheme, label }: TerminalScreen
 
   // xterm takes concrete colors, so they are read off the screen element the
   // stylesheet paints from tokens (the bridge theme.ts documents). A scheme
-  // flip, or a new terminal, re-reads them in place.
+  // flip, or a new terminal, re-reads them in place. WebGL paints an opaque
+  // canvas, so resolve the nearest opaque ancestor fill when `.screen` itself
+  // is transparent.
   useLayoutEffect(() => {
     const node = element.current
     const xterm = emulator.current
     if (node === null || xterm === undefined) return
     const style = getComputedStyle(node)
+    const background = resolveOpaqueBackground(node, style.backgroundColor)
     xterm.options.theme = {
-      background: style.backgroundColor,
+      background,
       foreground: style.color,
       cursor: style.color,
-      cursorAccent: style.backgroundColor,
+      cursorAccent: background,
       selectionBackground: style.color,
-      selectionForeground: style.backgroundColor,
+      selectionForeground: background,
     }
   }, [scheme, model, state.phase])
+
+  // Hardware-accelerated rendering via WebGL while visible, releasing the GPU
+  // context while hidden so retained sessions never hit the browser's WebGL
+  // context cap. Any initialization error or context loss falls back cleanly
+  // to xterm's built-in DOM renderer.
+  useLayoutEffect(() => {
+    const xterm = emulator.current
+    if (xterm === undefined || !visible) return
+    let webgl: WebglAddon | undefined
+    let contextLoss: { dispose(): void } | undefined
+    let disposed = false
+    const disposeWebgl = (): void => {
+      if (disposed) return
+      disposed = true
+      contextLoss?.dispose()
+      contextLoss = undefined
+      try { webgl?.dispose() } catch { /* already disposed with terminal */ }
+      webgl = undefined
+    }
+    try {
+      webgl = new WebglAddon()
+      contextLoss = webgl.onContextLoss(disposeWebgl)
+      xterm.loadAddon(webgl)
+    } catch {
+      disposeWebgl()
+    }
+    return disposeWebgl
+  }, [visible, model, label])
 
   // The frame protocol: replay a snapshot, append output, then ACK — the host
   // holds the next frame until this write's callback runs.
@@ -335,4 +367,21 @@ function fitScreen(
   if (cols < 2 || rows < 1) return
   xterm.resize(cols, rows)
   model.resize(cols, rows)
+}
+
+/**
+ * Resolve an opaque background fill for the WebGL canvas by walking ancestors
+ * when the screen node itself is painted `transparent`.
+ */
+function resolveOpaqueBackground(node: HTMLElement, fallback: string): string {
+  let el: HTMLElement | null = node
+  while (el !== null) {
+    const bg = getComputedStyle(el).backgroundColor.trim()
+    if (bg !== '' && bg !== 'transparent') {
+      const alpha = colorAlpha(bg)
+      if (alpha === null || alpha >= 0.9) return bg
+    }
+    el = el.parentElement
+  }
+  return fallback
 }

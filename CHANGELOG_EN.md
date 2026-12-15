@@ -4,6 +4,23 @@
 >
 > 📝 The Chinese [CHANGELOG](./CHANGELOG.md) is the authoritative, item-by-item record; this file carries the English summaries and has historically lagged behind it. Where the two disagree, the Chinese one is current.
 
+### 0.35.1-reveal.1 (local)
+
+- **The Tasks page shows the model each subagent actually uses.** The main agent and subagent cards, tree rows and node details now show the session's active model, including its reasoning effort when present; hover reveals the full provider/model route. The new copy covers every language.
+  - 🧪 Tests: `tests/tasks/tasks-page.spec.tsx` covers graph cards, tree rows and node details, verifying that the last used model wins, the selected model is shown before the first request, and agents without a recorded model omit the row.
+- **The Tasks page pauses polling while its session tree is idle.** Opening the page still fetches activity and workflows. When the main agent or a subagent starts running, polling resumes; after it finishes, the final state is read once more. Background workflows keep updating until they finish, and the header refresh button re-reads everything manually.
+  - 🧪 Tests: `tests/tasks/subagent-live-polling.spec.tsx` covers idle trees, resuming on activity, manual refresh and queued in-flight requests.
+- **Click Markdown screenshots to enlarge them.** In the Files preview, click a Markdown image in the body or a table to open the image viewer. Press Esc or click Close to return.
+  - 🧪 Tests: `tests/editor/markdown-images.spec.ts` covers the preview adapter; the mount smoke test covers opening the dialog, closing it with Esc and returning focus.
+- **The terminal renders with WebGL, falling back when unavailable.** Bottom terminals use xterm's WebGL renderer when WebGL is available, and fall back to the DOM renderer when context creation fails or the context is lost.
+  - 🧪 Tests: `tests/core/terminal-tab.spec.tsx` covers attaching, disposing and the WebGL fallback.
+- **Switching sessions keeps the bottom workbench that contains a terminal mounted.** Switching away and back keeps the previous terminal process and scrollback alive; sessions without terminal tabs do not get an extra hidden workbench.
+- **The editor header can reveal the current file in the file tree.** Clicking it opens the tree, selects and scrolls to the current file, and clears the search; ordinary directory expansions or file-list refreshes do not pull the view back to the target.
+  - 🧪 Tests: `tests/files/file-tree-reveal-scroll.spec.tsx`, `tests/native/native-surface.spec.ts` and `tests/core/state.spec.ts` cover target selection, tree-body-only scrolling, repeated reveal and rejection of out-of-root paths.
+- **Discard Git changes by hunk, file, or directory.** The working-tree diff offers a confirmed discard action for a selected hunk. File, directory and Changes-group actions restore unstaged edits and can explicitly delete untracked files without clearing the index or unrelated edits.
+- **Stage individual hunks and preview upstream commits.** Stage or unstage a hunk from a working tree diff. Use Incoming and Outgoing in the commit graph to review commits and their file changes on either side of the upstream comparison.
+- **Fetch remote updates from Git.** Use More Actions to fetch and refresh the incoming and outgoing counts. When local changes, untracked files, divergent history, or a missing upstream blocks a pull, the sidebar explains what to do. Expand Git output for the full diagnostic.
+
 ### v0.35.1
 
 - 📣 **Unified positioning & package metadata refresh**: updated npm (`package.json`), GitHub About, bilingual READMEs, and the in-app DSH Plugins page (`locale/*.json`, `detail/DETAIL*.md`) around a crisp user-focused tagline — a genuinely better, out-of-the-box dev workbench for DeepSeek Harness, deeply customizable with one-click fallback to official tabs — and added the in-app GUI installation guide.

@@ -539,6 +539,12 @@ export interface SidebarSessionHandle {
 }
 
 /** The client session list snapshot the sidebar subscribes to. */
+export interface SidebarModelRoute {
+  provider: string
+  model: string
+  reasoningEffort?: string
+}
+
 export interface SidebarSessionList {
   byId: Record<string, SidebarSessionSummary>
   /**
@@ -562,6 +568,8 @@ export interface SidebarSessionList {
 export interface SidebarProjectionSnapshot {
   values: {
     subagentCatalog?: readonly SidebarSubagentCatalogEntry[]
+    /** Routes recorded by the host for this session's last request and next request. */
+    modelSelection?: { lastUsed: SidebarModelRoute | null; next: SidebarModelRoute | null }
     /** The Lead Session's team board (only the team's Lead carries one). */
     agentTeam?: SidebarTeamProjection
     /** Provider-reported token usage, accumulated over the session's log. */

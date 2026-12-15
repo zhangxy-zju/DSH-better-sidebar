@@ -13,7 +13,7 @@ import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'
 import { DiffPane } from '../../src/client/changes/DiffPane.tsx'
 import { DiffTab } from '../../src/client/changes/DiffTab.tsx'
-import { api } from '../../src/client/shell/api.ts'
+import { api, SidebarApiError } from '../../src/client/shell/api.ts'
 import type { Context } from '../../src/shared/context-types.ts'
 import type { SessionScope } from '../../src/client/shell/api.ts'
 import type { SidebarDiffRef } from '../../src/client/shell/state.ts'
@@ -60,9 +60,10 @@ afterEach(() => { vi.restoreAllMocks() })
 describe('useGitDiffTarget through the inline preview pane (DiffPane)', () => {
   it('falls back to the other side when the requested side has no diff', async () => {
     const worktree: SidebarDiffRef = { kind: 'worktree', path: 'src/a.ts', staged: false }
-    const gitDiff = vi.spyOn(api, 'gitDiff').mockImplementation(async (_scope, _path, staged) => ({
-      diff: staged ? STAGED_PATCH : '',
-    }))
+    const gitDiff = vi.spyOn(api, 'gitDiff').mockImplementation(async (_scope, _path, staged) => (
+      staged ? { diff: STAGED_PATCH, hunkSnapshot: 'staged-snapshot' } : { diff: '' }
+    ))
+    const apply = vi.spyOn(api, 'gitApplyHunk').mockResolvedValue({ ok: true })
 
     const container = document.createElement('div')
     document.body.append(container)
@@ -86,6 +87,13 @@ describe('useGitDiffTarget through the inline preview pane (DiffPane)', () => {
       expect(gitDiff).toHaveBeenNthCalledWith(1, expect.anything(), 'src/a.ts', false, undefined)
       expect(gitDiff).toHaveBeenNthCalledWith(2, expect.anything(), 'src/a.ts', true, undefined)
       expect(container.textContent).toContain('staged-side')
+      expect(container.textContent).toContain(t('staged'))
+      const unstage = [...container.querySelectorAll('button')].find(button => button.textContent === t('unstageHunk'))
+      expect(unstage).toBeDefined()
+      await act(async () => { unstage!.click() })
+      await flushEffects()
+      expect(apply).toHaveBeenCalledExactlyOnceWith(SCOPE, 'src/a.ts', true, 'staged-snapshot', 0, undefined)
+      expect(gitDiff).toHaveBeenCalledTimes(4)
     } finally {
       act(() => { root.unmount() })
       container.remove()
@@ -243,6 +251,77 @@ describe('useGitDiffTarget through the dedicated diff tab (DiffTab)', () => {
     } finally {
       act(() => { root.unmount() })
       container.remove()
+    }
+  })
+
+
+  it('addresses a displayed hunk by patch order and refreshes a stale selection', async () => {
+    const read = vi.spyOn(api, 'gitDiff')
+      .mockResolvedValueOnce({ diff: TWO_GAP_PATCH, hunkSnapshot: 'first-snapshot' })
+      .mockResolvedValue({ diff: STAGED_PATCH, hunkSnapshot: 'second-snapshot' })
+    const apply = vi.spyOn(api, 'gitApplyHunk')
+      .mockRejectedValueOnce(new SidebarApiError('git-hunk-stale', 'file changed on disk'))
+      .mockResolvedValue({ ok: true })
+    const mounted = renderRoot(createElement(DiffTab, {
+      scope: SCOPE,
+      diff: { kind: 'worktree', path: 'src/a.ts', staged: false, worktree: '/linked', repoRoot: '/p' },
+    }))
+    const stageButtons = () => [...mounted.container.querySelectorAll('button')]
+      .filter(button => button.textContent === t('stageHunk'))
+    try {
+      await flushEffects()
+      expect(stageButtons()).toHaveLength(3)
+      await act(async () => { stageButtons()[1]!.click() })
+      await flushEffects()
+      expect(apply).toHaveBeenNthCalledWith(1, { ...SCOPE, repoRoot: '/p' }, 'src/a.ts', false, 'first-snapshot', 1, '/linked')
+      expect(mounted.container.querySelector('[role="alert"]')?.textContent).toBe(t('gitHunkStale'))
+      expect(read).toHaveBeenCalledTimes(2)
+      expect(stageButtons()).toHaveLength(1)
+      await act(async () => { stageButtons()[0]!.click() })
+      await flushEffects()
+      expect(apply).toHaveBeenNthCalledWith(2, { ...SCOPE, repoRoot: '/p' }, 'src/a.ts', false, 'second-snapshot', 0, '/linked')
+      expect(mounted.container.querySelector('[role="alert"]')).toBeNull()
+      expect(mounted.container.querySelector('[role="status"]')?.textContent).toBe(t('gitHunkStaged'))
+      expect(document.activeElement).toBe(mounted.container.querySelector('[role="group"]'))
+    } finally {
+      mounted.unmount()
+    }
+  })
+
+  it('asks before discarding a hunk and only sends the confirmed displayed patch', async () => {
+    const read = vi.spyOn(api, 'gitDiff')
+      .mockResolvedValueOnce({ diff: TWO_GAP_PATCH, hunkSnapshot: 'first-snapshot' })
+      .mockResolvedValue({ diff: '' })
+    const discard = vi.spyOn(api, 'gitDiscardHunk').mockResolvedValue({ ok: true })
+    const mounted = renderRoot(createElement(DiffTab, {
+      scope: SCOPE,
+      diff: { kind: 'worktree', path: 'src/a.ts', staged: false, worktree: '/linked', repoRoot: '/p' },
+    }))
+    const buttons = () => [...mounted.container.querySelectorAll<HTMLButtonElement>(`button[aria-label="${t('discardHunk')}"]`)]
+    try {
+      await flushEffects()
+      expect(buttons()).toHaveLength(3)
+      expect([...mounted.container.querySelectorAll('button')].filter(button => button.textContent === t('stageHunk'))).toHaveLength(3)
+      await act(async () => { buttons()[1]!.click() })
+      await flushEffects()
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t('discardHunkDesc'))
+      const cancel = [...document.querySelectorAll('button')].find(button => button.textContent === t('cancel'))!
+      await act(async () => { cancel.click() })
+      await flushEffects()
+      expect(discard).not.toHaveBeenCalled()
+      expect(read).toHaveBeenCalledTimes(1)
+
+      await act(async () => { buttons()[1]!.click() })
+      await flushEffects()
+      const confirm = [...document.querySelectorAll('button')].find(button => button.textContent === t('discardHunk'))!
+      await act(async () => { confirm.click() })
+      await flushEffects()
+      expect(discard).toHaveBeenCalledExactlyOnceWith({ ...SCOPE, repoRoot: '/p' }, 'src/a.ts', 'first-snapshot', 1, '/linked')
+      expect(read).toHaveBeenCalledTimes(3)
+      expect(mounted.container.querySelector('[role="status"]')?.textContent).toBe(t('gitHunkDiscarded'))
+      expect(document.activeElement).toBe(mounted.container.querySelector('[role="group"]'))
+    } finally {
+      mounted.unmount()
     }
   })
 

@@ -53,7 +53,7 @@ import { sessionMetrics } from './session-metrics.ts'
 import { hasTranscriptAside, openTranscriptAside } from './subagent-chat.ts'
 import { teamMembersOf, teamProjectionOf } from './team-projection.ts'
 import { treeSessionIds } from './subagent-lineage.ts'
-import { orderJobs, type TreeJob } from './subagent-jobs.ts'
+import { isJobLive, orderJobs, type TreeJob } from './subagent-jobs.ts'
 import { api } from '../shell/api.ts'
 import { usePolling } from '../shell/use-polling.ts'
 import { useNarrowViewport } from '../shell/breakpoints.ts'
@@ -177,7 +177,8 @@ interface CatalogRefreshFace {
 function useSubagentLive(
   rootId: string | undefined,
   active: boolean,
-): Readonly<Record<string, SidebarChildLiveView>> {
+  running: boolean,
+): { live: Readonly<Record<string, SidebarChildLiveView>>; refresh: () => void } {
   const [live, setLive] = useState<Readonly<Record<string, SidebarChildLiveView>>>(NO_LIVE)
   /**
    * What has been PUBLISHED. An equal answer must not reach React at all: even
@@ -205,17 +206,18 @@ function useSubagentLive(
     published.current = result.live
     setLive(current => (sameLive(current, result.live) ? current : result.live))
   }, [rootId])
-  usePolling(rootId !== undefined && active, poll, {
+  const refresh = usePolling(rootId !== undefined && active, poll, {
     intervalMs: POLL_MS,
     mode: 'self-scheduling',
     immediate: true,
+    repeat: running,
   })
 
-  return live
+  return { live, refresh }
 }
 
 /** The folded workflow runs of the tree (poll-driven; empty when none). */
-function useWorkflowRuns(rootId: string | undefined, active: boolean): readonly WorkflowRunView[] {
+function useWorkflowRuns(rootId: string | undefined, active: boolean, running: boolean): { runs: readonly WorkflowRunView[]; refresh: () => void } {
   const [runs, setRuns] = useState<readonly WorkflowRunView[]>(NO_RUNS)
   const published = useRef<readonly WorkflowRunView[]>(NO_RUNS)
   useEffect(() => {
@@ -233,12 +235,13 @@ function useWorkflowRuns(rootId: string | undefined, active: boolean): readonly 
     published.current = result.runs
     setRuns(current => (sameRuns(current, result.runs) ? current : result.runs))
   }, [rootId])
-  usePolling(rootId !== undefined && active, poll, {
+  const refresh = usePolling(rootId !== undefined && active, poll, {
     intervalMs: TELEMETRY_POLL_MS,
     mode: 'self-scheduling',
     immediate: true,
+    repeat: running,
   })
-  return runs
+  return { runs, refresh }
 }
 
 /**
@@ -317,8 +320,22 @@ export function SubagentView(props: {
   // The topology root: the main agent of the current session's tree.
   const rootId = useMemo(() => rootAncestor(byId, sessionId), [byId, sessionId])
   const rootSummary = rootId === undefined ? undefined : byId[rootId]
-  const live = useSubagentLive(rootId, active)
-  const runs = useWorkflowRuns(rootId, active)
+  const totals = useMemo(
+    () => rootId === undefined
+      ? { count: 0, runningCount: 0 }
+      : countSubagentDescendants(byId, rootId),
+    [byId, rootId],
+  )
+  const agentCount = totals.count + 1
+  const running = rootSummary?.running === true || totals.runningCount > 0
+
+  /** The tree's ordered job rows (owner-labeled, off the host's push roster). */
+  const treeJobs = useTreeJobs(ctx, byId, rootId, active)
+  const jobRows = treeJobs.rows
+  // A background workflow can outlive every Agent turn in its tree.
+  const workflowRunning = jobRows.some(({ job }) => job.kind === 'workflow' && job.owner !== undefined && isJobLive(job))
+  const { live, refresh: refreshActivity } = useSubagentLive(rootId, active, running)
+  const { runs, refresh: refreshWorkflows } = useWorkflowRuns(rootId, active, running || workflowRunning)
   // The root-led team, straight off the SAME snapshot the catalogs come from
   // (see team-projection.ts): undefined = no team here (no experimental layer,
   // or the root is not a Lead), which is exactly the "hide the strip" state.
@@ -392,6 +409,7 @@ export function SubagentView(props: {
         currentSessionId: sessionId,
         live,
         metrics,
+        projections: list.projectionsBySession,
         runs,
         teamMembers,
         teamTasks: team?.tasks ?? [],
@@ -402,8 +420,8 @@ export function SubagentView(props: {
         foldedIds,
         expandedGroups,
       })),
-    [byId, catalogs, rootId, sessionId, live, metrics, runs, teamMembers, team, folded,
-      autoFoldSettled, autoFoldBranches, autoFoldIdle, foldedIds, expandedGroups],
+    [byId, catalogs, rootId, sessionId, live, metrics, list.projectionsBySession, runs, teamMembers, team,
+      folded, autoFoldSettled, autoFoldBranches, autoFoldIdle, foldedIds, expandedGroups],
   )
 
   /**
@@ -490,7 +508,7 @@ export function SubagentView(props: {
     // (the projection store owns every session's values now); calling the
     // removed 0.1.6 name alone would make this button a silent no-op.
     const face = sessions as CatalogRefreshFace
-    void (face.refreshProjections ?? face.refreshSubagents)?.(parentSessionId)
+    void (face.refreshProjections ?? face.refreshSubagents)?.call(face, parentSessionId)
   }, [sessions])
 
   /** Jump from the detail window into the node's transcript. */
@@ -590,17 +608,6 @@ export function SubagentView(props: {
     setPopover({ kind: 'task', taskId, anchor })
   }, [])
 
-  const totals = useMemo(
-    () => rootId === undefined
-      ? { count: 0, runningCount: 0 }
-      : countSubagentDescendants(byId, rootId),
-    [byId, rootId],
-  )
-  const agentCount = totals.count + 1
-
-  /** The tree's ordered job rows (owner-labeled, off the host's push roster). */
-  const treeJobs = useTreeJobs(ctx, byId, rootId, active)
-  const jobRows = treeJobs.rows
   // Only the open panel's job is observed: the host streams output per observer.
   const openJob = popover?.kind === 'job'
     ? jobRows.find(row => row.job.id === popover.jobId)
@@ -748,6 +755,8 @@ export function SubagentView(props: {
           disabled={rootId === undefined}
           onClick={() => {
             if (rootId !== undefined) refresh(rootId)
+            refreshActivity()
+            refreshWorkflows()
           }}
         />
       </div>

@@ -117,6 +117,17 @@
   display: flex;
 }
 
+.panelSession {
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+  display: flex;
+}
+
+.panelSessionHidden {
+  display: none;
+}
+
 /* One tab's descriptor badge (a count capped at 99+, or a short text). */
 .tabBadge {
   flex: none;

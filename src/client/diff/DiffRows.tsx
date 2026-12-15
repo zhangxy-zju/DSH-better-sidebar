@@ -10,9 +10,10 @@
  * toggle like any fold).
  */
 import { useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
+import { IconTrashOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import { t } from '../locales/index.ts'
 import { coalesceInline, diffInline, MIN_FOLD, type DiffRow, type DiffSegment, type FoldSegment, type InlineDiff } from './rows.ts'
-import { ActionButton } from '../ui/index.ts'
+import { ActionButton, IconButton } from '../ui/index.ts'
 import { hasBlockComment, isColored, scanLine, type CodeToken, type TokenType } from './highlight.ts'
 import css from './diff.module.css'
 
@@ -115,6 +116,12 @@ function diffBlockEntries(segments: readonly DiffSegment[], lang: string | undef
   return entries
 }
 
+export interface DiffHunkAction {
+  label: string
+  busy: boolean
+  apply(index: number, keyboard: boolean): void
+}
+
 export interface DiffRowsProps {
   /** Precomputed segments (hunks and folds) for one file's diff. */
   segments: readonly DiffSegment[]
@@ -124,10 +131,12 @@ export interface DiffRowsProps {
    *  sliced by the fold's line ranges). Absent folds without `rows` — git's
    *  unemitted gaps without a resolver — stay non-expandable markers. */
   resolveFold?: (segment: FoldSegment) => Promise<readonly DiffRow[]>
+  hunkAction?: DiffHunkAction
+  discardAction?: DiffHunkAction
 }
 
 /** One file's diff rows: fold chips between hunks, highlighted code rows. */
-export function DiffRows({ segments, lang, resolveFold }: DiffRowsProps) {
+export function DiffRows({ segments, lang, resolveFold, hunkAction, discardAction }: DiffRowsProps) {
   // Long diff lines fold to one ellipsized row; the set holds expanded row keys.
   const [expandedLines, setExpandedLines] = useState<ReadonlySet<string>>(new Set())
   // Hunk-fold segments expanded by index; default collapsed.
@@ -219,13 +228,25 @@ export function DiffRows({ segments, lang, resolveFold }: DiffRowsProps) {
   }
 
   let renderedRows = 0
+  let hunkIndex = 0
   const renderSegment = (segment: DiffSegment, segIndex: number): ReactNode => {
     if (segment.kind === 'hunk') {
+      // Each unified hunk is one segment. Context folds have no patch ordinal.
+      const indexInPatch = hunkIndex++
       const capped = !expandedAll && renderedRows + segment.rows.length > MAX_ROWS
       const rows = capped ? segment.rows.slice(0, Math.max(MAX_ROWS - renderedRows, 0)) : segment.rows
       renderedRows += rows.length
       return (
         <div key={`hunk-${String(segIndex)}`}>
+          {(hunkAction ?? discardAction) !== undefined && !capped && rows.length > 0 && (
+            <div className={css.hunkTools}>
+              {hunkAction !== undefined && <button type="button" className={css.hunkAction} disabled={hunkAction.busy}
+                onClick={event => { hunkAction.apply(indexInPatch, event.detail === 0) }}>{hunkAction.label}</button>}
+              {discardAction !== undefined && <IconButton size="sm" danger icon={<IconTrashOutlineRegular size={13} />}
+                label={discardAction.label} disabled={discardAction.busy}
+                onClick={event => { discardAction.apply(indexInPatch, event.detail === 0) }} />}
+            </div>
+          )}
           {rows.map((row, index) => renderDiffRow(row, `${segIndex}-${String(index)}`))}
         </div>
       )

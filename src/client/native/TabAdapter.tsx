@@ -36,8 +36,8 @@ import { useSessionRoot } from '../shell/use-session-root.ts'
 import { useSessionScope } from '../shell/session-scope.ts'
 import type { BetterSidebarService, NativePathTab } from '../service.ts'
 import { t } from '../locales/index.ts'
-import { isUnread, toggleExpanded } from '../shell/state.ts'
-import type { SidebarStore, SidebarTab, TabType } from '../shell/state.ts'
+import { isUnread, revealPaths, toggleExpanded } from '../shell/state.ts'
+import type { SidebarState, SidebarStore, SidebarTab, TabType } from '../shell/state.ts'
 import css from './tab-adapter.module.css'
 import design from '../ui/design.module.css'
 
@@ -197,6 +197,8 @@ export interface NativeTabRecords {
    * view of that session mirrors); `sessionId` names the record's SEAT.
    */
   toggleExpanded(sessionId: string, id: string, path: string): void
+  /** Expand ancestors and issue a fresh reveal to this tab's FileTree. */
+  revealFile(seatSessionId: string, id: string, path: string): void
   /**
    * Keep only records of these sessions; the rest are forgotten. A session the
    * user deleted never unmounts anything the plugin can hook, so its records
@@ -422,6 +424,23 @@ export function createNativeTabRecords(): NativeTabRecords {
       store.reduceFor(scopeSessionId, state => toggleExpanded(state, path))
       syncExpanded()
     },
+    revealFile(seatSessionId, id, path) {
+      const key = viewKey(seatSessionId, id)
+      const entry = views.get(key)
+      if (entry === undefined || store === undefined) return
+      const contentSessionId = entry.scope.sessionId
+      const reveal = (state: SidebarState): SidebarState => revealPaths(state, entry.scope.cwd, [path])
+      if (store.getSnapshot().sessionId === contentSessionId) store.reduce(reveal)
+      else store.reduceFor(contentSessionId, reveal)
+      const sessionState = store.getSessionState(contentSessionId)
+      // This highlight belongs to the tab, not to all trees in the session.
+      // `put` reissues even an identical path, so a second click scrolls again.
+      put(key, {
+        ...entry,
+        expanded: sessionState?.expanded ?? entry.expanded,
+        revealed: sessionState?.revealed ?? [path],
+      })
+    },
     retain(sessions) {
       let dropped = false
       for (const [key, entry] of [...views]) {
@@ -578,6 +597,7 @@ export function NativeTabBody(props: NativeBodyInjected & NativeBodyFrameworkPro
           expanded: view.expanded,
           revealed: view.revealed,
           onToggleDir: (path: string) => { records.toggleExpanded(seatSessionId, nativeTab.id, path) },
+          onRevealFile: (path: string) => { records.revealFile(seatSessionId, nativeTab.id, path) },
           onReferenceFile: (path: string, isDir: boolean) => { referenceInChat(ctx, scopeSessionId, path, isDir) },
           onAddToConversation: (path: string) => { appendPathToConversation(ctx, scopeSessionId, path) },
           onOpenDiff: (tab: SidebarTab) => {

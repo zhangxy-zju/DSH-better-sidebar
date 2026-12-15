@@ -128,8 +128,6 @@ async function seedSession(): Promise<void> {
     '<a id="readme-anchor"></a>',
     '## Setup',
     '',
-    '![local image](pic.png)',
-    '',
     `![data image](data:image/png;base64,${ONE_PIXEL_PNG})`,
     '',
     `![file url image](${seededPngUrl})`,
@@ -151,7 +149,7 @@ async function seedSession(): Promise<void> {
     '',
     '| col | note |',
     '| --- | --- |',
-    '| alpha | line one<br/>line two |',
+    '| alpha | line one<br/>line two ![local image](pic.png) |',
     '',
     '[def]: https://example.com/def',
     '',
@@ -792,6 +790,18 @@ test('plugin mounts into the DSH shell and survives a built-in tab sweep', async
       { message: 'each local markdown image (relative and file: URL) must decode in the real browser' },
     ).toBeGreaterThan(0)
   }
+  const imageButton = pane.locator('td').getByRole('button', { name: /local image/ })
+  const screenshot = imageButton.getByRole('img')
+  await expect(screenshot).toHaveCSS('max-width', '100%')
+  await expect(screenshot).toHaveCSS('max-height', 'none')
+  const screenshotSrc = await screenshot.getAttribute('src')
+  await imageButton.click()
+  const imageDialog = page.getByRole('dialog', { name: /^(Image preview|图片预览)$/ })
+  await expect(imageDialog).toBeVisible()
+  await expect(imageDialog.getByRole('img', { name: 'local image' })).toHaveAttribute('src', screenshotSrc!)
+  await page.keyboard.press('Escape')
+  await expect(imageDialog).toHaveCount(0)
+  await expect(imageButton).toBeFocused()
   const dataImage = pane.locator('img[src^="data:image/png;base64,"]').first()
   await expect(dataImage, 'a markdown data:image must render as an <img>').toHaveCount(1, { timeout: 30_000 })
   await dataImage.scrollIntoViewIfNeeded()

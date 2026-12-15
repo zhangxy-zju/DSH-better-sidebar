@@ -11,17 +11,18 @@
  *    index, so a file that was staged and then edited again keeps its staged
  *    content and its staged row, and only the unstaged row disappears.
  *
- * An untracked file is a worktree-only change too, but it has no index entry to
- * restore from — it gets no button, which the assertion below also pins.
+ * An untracked file is a worktree-only change too: after the same confirmation
+ * the plugin deletes it, while ignored and tracked content stays untouched.
  *
  * The fixture is a throwaway repository; waits are locator/poll based.
  */
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, expect, type Locator, type Page } from '@playwright/test'
 import { createHostApi, dismissOnboarding, gotoPage, hostRpc, sendFirstMessage } from './host'
+import { removeTree } from '../temp-tree'
 
 /** The button's accessible name in either shipped builtin language: the mount
  *  lane does not pin the host's UI language, so the spec reads whichever the
@@ -52,8 +53,8 @@ function buildFixture(): { root: string; util: string; status: string[] } {
   writeFileSync(util, STAGED_BODY)
   git('add', 'src/app/util.ts')
   writeFileSync(util, DIRTY_BODY)
-  // An untracked path is worktree-only too, but there is no index entry to
-  // restore it from: it must not offer a discard.
+  // An untracked path is worktree-only too: the row offers the same
+  // confirmation-gated discard, which deletes only that untracked file.
   writeFileSync(join(root, 'docs/notes.md'), 'notes\n')
   // `-uall`: a directory holding one untracked file must be reported as that
   // file's path, which is the row path the panel shows.
@@ -113,10 +114,13 @@ test('the unstaged row discards only its worktree change, and only after confirm
     expect(stageBox!.x - (discardBox!.x + discardBox!.width), 'the pair must read as one cluster').toBeLessThanOrEqual(3)
     expect(Math.abs(discardBox!.width - stageBox!.width), 'both actions keep the same box').toBeLessThan(1)
 
-    // The untracked row keeps its single stage action.
+    // The untracked row carries the same discard/stage pair: its discard
+    // deletes the file after the same confirmation instead of restoring it.
     const untracked = page.locator('[data-group="unstaged"] [data-row="docs/notes.md"]')
     await expect(untracked).toBeVisible()
-    expect(await labelsOf(untracked)).toEqual([stageLabel])
+    const [untrackedDiscard, untrackedStage] = await labelsOf(untracked)
+    expect(DISCARD_LABELS).toContain(untrackedDiscard)
+    expect(untrackedStage).toBe(stageLabel)
 
     // 2. It asks first; the file is untouched while the dialog is up.
     const dialog = page.getByRole('dialog')
@@ -149,5 +153,131 @@ test('the unstaged row discards only its worktree change, and only after confirm
     expect(pageErrors).toEqual([])
   } finally {
     await api.dispose()
+  }
+})
+
+/** Real host and real Git. Each confirmed operation affects only its selected
+ * target and preserves HEAD, the index, ignored files, and unrelated changes. */
+test('Git confirms hunk, mixed directory and untracked file discard', async ({ page }, testInfo) => {
+  const scratch = mkdtempSync(join(process.env.DSH_E2E_WORKSPACE ?? tmpdir(), 'sidebar-discard-e2e-'))
+  const work = join(scratch, 'work')
+  const git = (...args: string[]): string => execFileSync('git', ['-C', work, ...args], { encoding: 'utf8' }).trim()
+  const read = (path: string): string => readFileSync(join(work, path), 'utf8')
+  const write = (path: string, content: string): void => { writeFileSync(join(work, path), content) }
+  try {
+    execFileSync('git', ['init', '-q', '-b', 'main', work], { encoding: 'utf8' })
+    git('config', 'core.autocrlf', 'false')
+    mkdirSync(join(work, 'draft'), { recursive: true })
+    const base = Array.from({ length: 24 }, (_, i) => `export const item${i} = ${i}\n`).join('')
+    write('.gitignore', '/draft/ignored.log\n')
+    write('code.ts', base)
+    write('keep.ts', 'base\n')
+    write('draft/keep.ts', 'base\n')
+    git('add', '.')
+    git('-c', 'user.name=Fixture', '-c', 'user.email=f@invalid.test', '-c', 'core.hooksPath=/dev/null', 'commit', '-q', '-m', 'base')
+    const headBefore = git('rev-parse', 'HEAD')
+    write('keep.ts', 'staged\n')
+    write('draft/keep.ts', 'staged directory edit\n')
+    git('add', 'keep.ts', 'draft/keep.ts')
+    const indexBefore = git('write-tree')
+    const restored = base.replace('item18 = 18\n', 'item18 = 118\n')
+    const changed = restored.replace('item1 = 1\n', 'item1 = 101\n')
+    write('code.ts', changed)
+    write('draft/keep.ts', 'working directory edit\n')
+    write('draft/scratch.ts', 'scratch\n')
+    write('draft/ignored.log', 'ignored\n')
+    write('single.ts', 'single\n')
+    write('unrelated.ts', 'unrelated\n')
+    expect(git('check-ignore', '--', 'draft/ignored.log')).toBe('draft/ignored.log')
+
+    const api = await createHostApi()
+    try {
+      const { value: { workspace } } = await hostRpc<{ workspace: { workspaceId: string } }>(api, 'workspace.create', { path: work })
+      const session = await hostRpc<{ sessionId: string }>(api, 'session.create', { workspaceId: workspace.workspaceId })
+      expect(session.value.sessionId).toBeTruthy()
+      await gotoPage(page)
+      await openGitPage(page)
+      const pane = page.locator('[class*="diffPane"]')
+      const changes = page.locator('[data-scm-section="changes"]')
+      const unstaged = changes.locator('[data-group="unstaged"]')
+      const staged = changes.locator('[data-group="staged"]')
+      const dialog = page.getByRole('dialog')
+      const footer = dialog.locator('button[class*="confirmAction"]')
+      const cancel = footer.first()
+      const confirmDiscard = footer.last()
+      const hunkDiscard = 'button[aria-label="Discard this hunk"], button[aria-label="撤销此块"]'
+      const discardRow = 'button[aria-label="Discard changes"], button[aria-label="放弃更改"]'
+
+      await test.step('Cancel a hunk discard, then confirm and keep the other hunk', async () => {
+        await unstaged.locator('[data-path="code.ts"]').click()
+        const discard = pane.locator(hunkDiscard)
+        await expect(discard).toHaveCount(2)
+        await page.screenshot({ path: testInfo.outputPath('hunk-discard-actions.png') })
+        await discard.first().click()
+        await expect(dialog).toBeVisible()
+        expect(read('code.ts')).toBe(changed)
+        await cancel.click()
+        await expect(dialog).toBeHidden()
+        expect(read('code.ts')).toBe(changed)
+
+        await discard.first().click()
+        await confirmDiscard.click()
+        await expect.poll(() => read('code.ts')).toBe(restored)
+        await expect(discard).toHaveCount(1)
+        expect(git('write-tree')).toBe(indexBefore)
+      })
+
+      await test.step('Restore tracked changes and delete untracked files in one directory', async () => {
+        const dir = unstaged.locator('[data-row="draft"]')
+        await expect(unstaged.locator('[data-path="draft/keep.ts"]')).toBeVisible()
+        await expect(unstaged.locator('[data-path="draft/scratch.ts"]')).toBeVisible()
+        await expect(unstaged.locator('[data-path="draft/ignored.log"]')).toHaveCount(0)
+        await dir.hover()
+        await dir.locator(discardRow).first().click()
+        await expect(dialog).toBeVisible()
+        expect(read('draft/keep.ts')).toBe('working directory edit\n')
+        expect(read('draft/scratch.ts')).toBe('scratch\n')
+        await page.screenshot({ path: testInfo.outputPath('directory-discard-confirm.png') })
+        await confirmDiscard.click()
+        await expect(dir).toHaveCount(0)
+        await expect(staged.locator('[data-path="draft/keep.ts"]')).toBeVisible()
+        expect(read('draft/keep.ts')).toBe('staged directory edit\n')
+        expect(existsSync(join(work, 'draft/scratch.ts'))).toBe(false)
+        expect(read('draft/ignored.log')).toBe('ignored\n')
+        expect(read('single.ts')).toBe('single\n')
+      })
+
+      await test.step('Require explicit confirmation before deleting a single untracked file', async () => {
+        const row = unstaged.locator('[data-row="single.ts"]')
+        const discard = row.locator(discardRow)
+        await row.hover()
+        await discard.click()
+        await expect(dialog).toBeVisible()
+        expect(read('single.ts')).toBe('single\n')
+        await cancel.click()
+        await expect(dialog).toBeHidden()
+        await expect(row).toBeVisible()
+        expect(read('single.ts')).toBe('single\n')
+
+        await row.hover()
+        await discard.click()
+        await page.screenshot({ path: testInfo.outputPath('untracked-discard-confirm.png') })
+        await confirmDiscard.click()
+        await expect(row).toHaveCount(0)
+        expect(existsSync(join(work, 'single.ts'))).toBe(false)
+      })
+
+      expect(read('code.ts')).toBe(restored)
+      expect(read('keep.ts')).toBe('staged\n')
+      expect(read('unrelated.ts')).toBe('unrelated\n')
+      expect(read('draft/ignored.log')).toBe('ignored\n')
+      expect(git('write-tree')).toBe(indexBefore)
+      expect(git('rev-parse', 'HEAD')).toBe(headBefore)
+      await page.screenshot({ path: testInfo.outputPath('after-directed-discard.png') })
+    } finally {
+      await api.dispose()
+    }
+  } finally {
+    removeTree(scratch)
   }
 })

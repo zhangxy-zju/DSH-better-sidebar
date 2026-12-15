@@ -190,6 +190,8 @@ export interface TabComponentProps {
   /** The explorer's reveal-highlight set (ExplorerView; "Show in folder" targets). */
   revealed?: string[]
   onToggleDir?: (path: string) => void
+  /** Expand/select a path in this tab's file tree (native-tab adapter supplied). */
+  onRevealFile?: (path: string) => void
   onReferenceFile?: (path: string, isDir: boolean) => void
   /** Append the row's absolute path to the composer draft (the explorer's
    *  "add to conversation" row; absent → that row is not rendered). */
@@ -1214,7 +1216,7 @@ export function matchUrlTarget(tabs: readonly TabDescriptor[], url: URL): TabDes
  * The plugin version this service instance reports. Keep in lockstep with
  * `package.json`'s version — `tests/service.spec.ts` asserts the pair.
  */
-export const SIDEBAR_SERVICE_VERSION = '0.35.1'
+export const SIDEBAR_SERVICE_VERSION = '0.35.1-reveal.1'
 
 /**
  * Monotonic capability list consumers use to gate new API usage (features

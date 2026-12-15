@@ -16,7 +16,8 @@ import { createElement } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { act } from 'react-dom/test-utils'
 import { GitLens } from '../../src/client/changes/GitLens.tsx'
-import { api, type GitStatusResult, type GitWorktree } from '../../src/client/shell/api.ts'
+import { api, SidebarApiError, type GitStatusResult, type GitWorktree } from '../../src/client/shell/api.ts'
+import type { SidebarDiffRef } from '../../src/client/shell/state.ts'
 import { t } from '../../src/client/locales/index.ts'
 
 import { setupReactAct } from '../test-utils.ts'
@@ -37,14 +38,15 @@ function mockGit(entries: Array<{ path: string; xy: string }>): void {
   })
 }
 
-function mountGit(root: Root): void {
+function mountGit(root: Root, onClearPreview?: () => void, selectedRef: SidebarDiffRef | null = null): void {
   act(() => {
     root.render(createElement(GitLens, {
       scope: { sessionId: 'session', cwd: MAIN },
       onOpenFile: () => {},
       onPreview: () => {},
-      selectedRef: null,
+      selectedRef,
       visible: true,
+      onClearPreview,
     }))
   })
 }
@@ -78,6 +80,7 @@ async function selectRemoteAction(container: HTMLElement, label: string): Promis
 function errorLine(container: HTMLElement, text: string): HTMLElement | undefined {
   return [...container.querySelectorAll<HTMLElement>('[role="alert"]')]
     .find(node => (node.textContent ?? '').includes(text))
+    ?.closest<HTMLElement>('[data-kind="error"]') ?? undefined
 }
 
 beforeEach(() => {
@@ -90,8 +93,12 @@ afterEach(() => {
 })
 
 describe('GitLens More Actions menu: remote actions', () => {
-  it('pushes and pulls the selected checkout, reporting failures on the same status line', async () => {
+  it('fetches, pushes and pulls the selected checkout, reporting failures on the same status line', async () => {
     mockGit([{ path: 'src/a.ts', xy: ' M' }])
+    let completeFetch: () => void = () => { throw new Error('Fetch did not start') }
+    const fetch = vi.spyOn(api, 'gitFetch').mockImplementation(() => new Promise(resolve => {
+      completeFetch = () => { resolve({ ok: true }) }
+    }))
     const push = vi.spyOn(api, 'gitPush').mockResolvedValue({ ok: true })
     const pull = vi.spyOn(api, 'gitPull').mockRejectedValue(new Error('Not possible to fast-forward'))
 
@@ -99,6 +106,16 @@ describe('GitLens More Actions menu: remote actions', () => {
     try {
       mountGit(root)
       await flushEffects()
+
+      await selectRemoteAction(container, t('gitFetch'))
+      expect(fetch).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'session' }), MAIN)
+      const status = container.querySelector('[data-git-footer] [role="status"]')
+      expect(status?.textContent).toBe(t('gitFetchPending'))
+      await act(async () => { completeFetch() })
+      await flushEffects()
+      expect(container.querySelector('[data-git-footer] [role="status"]')?.textContent).toBe(t('gitFetchDone'))
+      expect(pull).not.toHaveBeenCalled()
+      expect(push).not.toHaveBeenCalled()
 
       await selectRemoteAction(container, t('push'))
       expect(push).toHaveBeenCalledWith(expect.objectContaining({ sessionId: 'session' }), MAIN)
@@ -110,12 +127,60 @@ describe('GitLens More Actions menu: remote actions', () => {
       expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1)
       expect(container.querySelector('[data-git-footer]')!.contains(error!)).toBe(true)
 
-      // A screenful of git stderr keeps its height but must be dismissible
-      // instead of squatting in the docked footer.
-      const dismiss = error!.querySelector<HTMLButtonElement>(`button[aria-label="${t('dismiss')}"]`)
+      const output = ['error: would be overwritten by merge:', ...Array.from({ length: 100 }, (_, n) => `\tpath/${n}.png`)].join('\n')
+      pull.mockRejectedValueOnce(new SidebarApiError('git-pull-working-tree', output))
+      await selectRemoteAction(container, t('pull'))
+      const blocked = errorLine(container, t('gitPullWorkingTree'))!
+      const details = blocked.querySelector<HTMLDetailsElement>('details')!
+      expect(details.open).toBe(false)
+      expect(details.querySelector('pre')?.textContent).toBe(output)
+      expect(container.querySelectorAll('[role="alert"]')).toHaveLength(1)
+      const dismiss = blocked.querySelector<HTMLButtonElement>(`button[aria-label="${t('dismiss')}"]`)
       expect(dismiss).not.toBeNull()
       act(() => { dismiss!.click() })
       expect(container.querySelectorAll('[role="alert"]')).toHaveLength(0)
+    } finally {
+      act(() => { root.unmount() })
+      container.remove()
+    }
+  })
+
+  it('confirms before discarding mixed directories and untracked files', async () => {
+    mockGit([{ path: 'src/a.ts', xy: ' M' }, { path: 'src/new.txt', xy: '??' }, { path: 'new/file.txt', xy: '??' }])
+    const tracked = vi.spyOn(api, 'gitDiscard').mockResolvedValue({ ok: true })
+    const untracked = vi.spyOn(api, 'gitDiscardUntracked').mockResolvedValue({ ok: true })
+    const clearPreview = vi.fn()
+    const { container, root } = makeRoot()
+    const actions = (scope: ParentNode) => [...scope.querySelectorAll<HTMLButtonElement>(`button[aria-label="${t('discard')}"]`)]
+    const confirm = () => [...document.querySelectorAll('button')].find(button => button.textContent === t('discard'))!
+    const cancel = () => [...document.querySelectorAll('button')].find(button => button.textContent === t('cancel'))!
+    try {
+      mountGit(root, clearPreview, { kind: 'worktree', path: 'new/file.txt', staged: false })
+      await flushEffects()
+      const group = container.querySelector('[data-group="unstaged"]')!
+      const directory = group.querySelector('[data-row="src"]')!
+      await act(async () => { actions(directory)[0]!.click() })
+      await flushEffects()
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t('discardUntrackedDesc', { path: 'src' }))
+      await act(async () => { cancel().click() })
+      await flushEffects()
+      expect(tracked).not.toHaveBeenCalled()
+      expect(untracked).not.toHaveBeenCalled()
+
+      await act(async () => { actions(directory)[0]!.click() })
+      await act(async () => { confirm().click() })
+      await flushEffects()
+      expect(tracked).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'session' }), 'src/a.ts', MAIN)
+      expect(untracked).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ sessionId: 'session' }), 'src/new.txt', MAIN)
+
+      const file = group.querySelector('[data-row="new/file.txt"]')!
+      await act(async () => { actions(file)[0]!.click() })
+      await flushEffects()
+      expect(document.querySelector('[role="dialog"]')?.textContent).toContain(t('discardUntrackedDesc', { path: 'new/file.txt' }))
+      await act(async () => { confirm().click() })
+      await flushEffects()
+      expect(untracked).toHaveBeenNthCalledWith(2, expect.objectContaining({ sessionId: 'session' }), 'new/file.txt', MAIN)
+      expect(clearPreview).toHaveBeenCalled()
     } finally {
       act(() => { root.unmount() })
       container.remove()

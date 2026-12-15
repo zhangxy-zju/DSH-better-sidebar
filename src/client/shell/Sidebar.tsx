@@ -33,11 +33,11 @@ import { referenceInChat as referenceInChatShared } from '../sidechat/reference-
 import { appendPathToConversation } from '../sidechat/path-in-chat.ts'
 import { DockFallback } from './DockFallback.tsx'
 import {
-  BOTTOM_MIN, CONVERSATION_MIN,
+  allLeaves, BOTTOM_MIN, CONVERSATION_MIN,
   isUnread,
   leafWithTab, moveTab, moveTabToEdge, openDiffTab, resizeSplitIn,
   setBottomHeight, toggleBottomPanel, toggleExpanded,
-  type DropZone, type SidebarStore, type SidebarTab,
+  type DropZone, type SidebarState, type SidebarStore, type SidebarTab,
 } from './state.ts'
 import { IconPanelBottomOutline16 } from './icons.tsx'
 import { Workbench, type WorkbenchActions } from './Workbench.tsx'
@@ -98,6 +98,11 @@ function injectUserCss(attr: string, id: string, cssText: string): HTMLStyleElem
   tag.textContent = cssText
   document.head.appendChild(tag)
   return tag
+}
+
+/** Whether a session's bottom workbench currently holds any live terminal tab. */
+function hasBottomTerminal(state: SidebarState): boolean {
+  return allLeaves(state.bottomSplits).some(leaf => leaf.tabs.some(tab => tab.type === 'terminal-bottom'))
 }
 
 export function Sidebar(props: { ctx: Context; store: SidebarStore }) {
@@ -557,6 +562,12 @@ export function Sidebar(props: { ctx: Context; store: SidebarStore }) {
     })
   }, [openInApp])
 
+  // Keep visited bottom workbenches with live terminal tabs mounted across
+  // session switches so xterm instances and host terminal attachments are not
+  // torn down and replayed from scratch when returning to a conversation.
+  const retainedTerminalSessionsRef = useRef<string[]>([])
+  const sessionCwdCacheRef = useRef<Map<string, string | undefined>>(new Map())
+
   if (state === undefined || sessionId === undefined) {
     // No conversation yet: the host stays mounted (the drag shield keeps
     // covering the region) but nothing is rendered — the toggle button lives
@@ -564,6 +575,23 @@ export function Sidebar(props: { ctx: Context; store: SidebarStore }) {
     return <div data-dsh-panel-host {...osFileDragShield} />
   }
   const blankEntry = <DockFallback store={store} />
+
+  const sessionStates = store.getSessionStates()
+  if (cwd !== undefined) {
+    sessionCwdCacheRef.current.set(sessionId, cwd)
+  }
+  for (const cachedId of [...sessionCwdCacheRef.current.keys()]) {
+    if (!sessionStates.has(cachedId)) sessionCwdCacheRef.current.delete(cachedId)
+  }
+  const retained = retainedTerminalSessionsRef.current.filter((sid) => {
+    const candidate = sid === sessionId ? state : sessionStates.get(sid)
+    return candidate !== undefined && hasBottomTerminal(candidate)
+  })
+  if (hasBottomTerminal(state) && !retained.includes(sessionId)) {
+    retained.push(sessionId)
+  }
+  retainedTerminalSessionsRef.current = retained
+  const mountedSessionIds = retained.includes(sessionId) ? retained : [...retained, sessionId]
 
   const bottomPanelHeight = bottomPushHeight({
     open: true,
@@ -653,21 +681,26 @@ export function Sidebar(props: { ctx: Context; store: SidebarStore }) {
    * polling while the page is not actually visible). The pane id travels
    * with the tab so diff tabs can split below their source pane.
    */
-  const renderTab = (tab: SidebarTab, active: boolean, paneId: string) => {
+  const renderTabFor = (
+    targetSessionId: string,
+    targetState: SidebarState,
+    targetCwd: string | undefined,
+    isCurrentSession: boolean,
+  ) => (tab: SidebarTab, active: boolean, paneId: string) => {
     return (
       <TabContent
         tab={tab}
         paneId={paneId}
-        sessionId={sessionId}
-        cwd={cwd}
-        expanded={state.expanded}
-        revealed={state.revealed ?? []}
+        sessionId={targetSessionId}
+        cwd={targetCwd}
+        expanded={targetState.expanded}
+        revealed={targetState.revealed ?? []}
         onToggleDir={(path) => { store.reduce(s => toggleExpanded(s, path)) }}
         onReferenceFile={referenceInChat}
         onAddToConversation={addToConversation}
         ctx={ctx}
         store={store}
-        visible={state.bottomOpen && active}
+        visible={isCurrentSession && targetState.bottomOpen && active}
         onSubagentJump={(childSessionId) => { subagentJumpRef.current = childSessionId }}
         onOpenDiff={(diffTab) => { store.reduce(s => openDiffTab(s, paneId, diffTab)) }}
         localeRevision={localeRevision}
@@ -754,19 +787,33 @@ export function Sidebar(props: { ctx: Context; store: SidebarStore }) {
           />
         </Tooltip>
         <div className={css.panelBody}>
-          <Workbench
-            state={state}
-            tree={state.bottomSplits}
-            newTabOptions={newTabOptions}
-            actions={actions}
-            onNewTab={onNewTab}
-            renderTab={renderTab}
-            getTabIcon={tabIconOf}
-            getTabBadge={tabBadgeOf}
-            isTabUnread={isTabUnread}
-            getTabRightActions={tabRightActionsOf}
-            onRevealInFileManager={revealTabFile}
-          />
+          {mountedSessionIds.map((mountedId) => {
+            const isCurrentSession = mountedId === sessionId
+            const targetState = isCurrentSession ? state : sessionStates.get(mountedId)
+            if (targetState === undefined) return null
+            const targetCwd = isCurrentSession ? cwd : sessionCwdCacheRef.current.get(mountedId)
+            return (
+              <div
+                key={mountedId}
+                className={clsx(css.panelSession, !isCurrentSession && css.panelSessionHidden)}
+                data-dsh-bottom-session={mountedId}
+              >
+                <Workbench
+                  state={targetState}
+                  tree={targetState.bottomSplits}
+                  newTabOptions={newTabOptions}
+                  actions={actions}
+                  onNewTab={onNewTab}
+                  renderTab={renderTabFor(mountedId, targetState, targetCwd, isCurrentSession)}
+                  getTabIcon={tabIconOf}
+                  getTabBadge={isCurrentSession ? tabBadgeOf : undefined}
+                  isTabUnread={isCurrentSession ? isTabUnread : (tab) => isUnread(targetState, tab.type)}
+                  getTabRightActions={isCurrentSession ? tabRightActionsOf : undefined}
+                  onRevealInFileManager={revealTabFile}
+                />
+              </div>
+            )
+          })}
         </div>
       </div>
     </div>

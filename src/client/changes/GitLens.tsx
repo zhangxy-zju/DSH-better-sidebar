@@ -70,6 +70,30 @@ function errorMessage(reason: unknown): string {
   return reason instanceof Error ? reason.message : String(reason)
 }
 
+interface GitActionFeedback {
+  message: string
+  details?: string
+  kind?: 'hint' | 'loading'
+}
+
+const pullFailureMessages = new Map<string, Parameters<typeof t>[0]>([
+  ['git-pull-local-changes', 'gitPullLocalChanges'],
+  ['git-pull-untracked-files', 'gitPullUntrackedFiles'],
+  ['git-pull-working-tree', 'gitPullWorkingTree'],
+  ['git-pull-diverged', 'gitPullDiverged'],
+  ['git-pull-no-upstream', 'gitPullNoUpstream'],
+])
+
+function remoteFailure(label: 'pushError' | 'pullError' | 'gitFetchError', reason: unknown): GitActionFeedback {
+  const output = errorMessage(reason)
+  const summary = label === 'pullError' && reason instanceof SidebarApiError
+    ? pullFailureMessages.get(reason.code)
+    : undefined
+  if (summary !== undefined) return { message: t(summary), details: output }
+  if (output.includes('\n') || output.length > 200) return { message: t(label), details: output }
+  return { message: `${t(label)}: ${output}` }
+}
+
 /** Existing Host fact used only to disambiguate ambiguous path spellings (a
  *  leading `//` is either POSIX or Windows UNC). Read through the guarded
  *  face; never rendered and never requested. */
@@ -161,7 +185,6 @@ interface ConfirmState {
 interface FileMenuState {
   path: string
   staged: boolean
-  untracked: boolean
   x: number
   y: number
 }
@@ -297,16 +320,15 @@ const FileRow = memo(function FileRow(props: {
   onPreview: (node: ChangeFile, staged: boolean) => void
   onContextMenu: (event: MouseEvent, node: ChangeFile, staged: boolean) => void
   onToggleStage: (path: string, staged: boolean) => void
-  onDiscard: (node: ChangeFile) => void
+  onDiscard: (path: string) => void
 }): ReactNode {
   const { row: node, staged, busy, selected } = props
   const action = staged ? t('unstage') : t('stage')
-  // Only the WORKTREE side can be discarded, and only for a tracked path: the
-  // backend restores the path from the index (`git checkout -- <path>`), which
-  // is what leaves a partly staged file's staged half intact. An untracked path
-  // has no index entry to restore and an unmerged one is git's to resolve, so
-  // neither gets a button — a hidden control rather than one that always errors.
-  const discardable = !staged && !isUntrackedStatus(node.status) && node.status.tone !== 'conflict'
+  // Only the WORKTREE side can be discarded. A tracked path is restored from
+  // the index; an untracked path is deleted (both after confirmation). An
+  // unmerged one is git's to resolve, so it gets no button — a hidden control
+  // rather than one that always errors.
+  const discardable = !staged && node.status.tone !== 'conflict'
   return (
     <div className={css.row} style={{ paddingLeft: props.depth * 12 + 8 }} data-row={node.path} data-selected={selected ? 'true' : undefined}>
       <IndentGuides depth={props.depth} />
@@ -332,7 +354,7 @@ const FileRow = memo(function FileRow(props: {
         data-action="discard"
         label={t('discard')}
         icon={DISCARD_ICON}
-        onClick={() => { props.onDiscard(node) }}
+        onClick={() => { props.onDiscard(node.path) }}
       />}
       <IconButton
         size="sm"
@@ -364,6 +386,7 @@ const DirRow = memo(function DirRow(props: {
   merge: boolean
   onToggle: (key: string) => void
   onToggleStage: (path: string, staged: boolean, merge?: boolean) => void
+  onDiscard: (path: string) => void
 }): ReactNode {
   const { row: node, staged, open, busy, merge } = props
   const key = `${merge ? 'm' : staged ? 's' : 'u'}:${node.path}`
@@ -394,6 +417,14 @@ const DirRow = memo(function DirRow(props: {
           <span className={css.dirName}>{dirLeaf}</span>
         </span>
       </button>
+      {!busy && !merge && !staged && <IconButton size="sm" className={`${css.rowAction} ${css.rowDiscard}`} danger
+        disabled={busy}
+        data-action="discard"
+        label={t('discard')} icon={DISCARD_ICON}
+        onClick={(event) => {
+          event.stopPropagation()
+          props.onDiscard(node.path)
+        }} />}
       <IconButton
         size="sm"
         className={css.rowAction}
@@ -443,6 +474,8 @@ export interface GitLensProps {
 
 export function GitLens(props: GitLensProps) {
   const { scope, onOpenFile, onPreview, selectedRef, visible, active = visible, ctx } = props
+  const clearGitPreview = useRef(props.onClearPreview)
+  useLayoutEffect(() => { clearGitPreview.current = props.onClearPreview }, [props.onClearPreview])
 
   const service = ctx?.get('betterSidebar')
   /** The file row's artwork: a registered icon wins, else the host's own
@@ -475,6 +508,7 @@ export function GitLens(props: GitLensProps) {
   const [changesOpen, setChangesOpen] = useState(true)
   const [graphBranch, setGraphBranch] = useState<GraphBranchValue>({ mode: 'auto', ref: '' })
   const [graphBranches, setGraphBranches] = useState<readonly GitGraphBranch[]>([])
+  const [graphDirection, setGraphDirection] = useState<'incoming' | 'outgoing'>()
   const [graphOpen, setGraphOpen] = useState(true)
   /** Section weights of the changes/graph stack; kept in memory, the Git page has no settings key yet. */
   const [sectionWeights, setSectionWeights] = useState<Record<string, number>>({})
@@ -529,7 +563,7 @@ export function GitLens(props: GitLensProps) {
     box.style.overflowY = box.scrollHeight > max ? 'auto' : 'hidden'
   }, [commitMsg, changesOpen, visible])
   /** One footer status channel for generation and Git mutations. */
-  const [actionError, setActionError] = useState<string | null>(null)
+  const [actionFeedback, setActionFeedback] = useState<GitActionFeedback | null>(null)
   /** The lens-level error banner (refresh / branch switch / history paging). */
   const [viewError, setViewError] = useState<string | null>(null)
 
@@ -656,12 +690,13 @@ export function GitLens(props: GitLensProps) {
     setCommitting(false)
     setBranchNames([])
     setGraphRefresh(value => value + 1)
-    setActionError(null)
+    setActionFeedback(null)
     setFileMenu(null)
     setHistoryMenu(null)
     setConfirm(null)
     setMoreMenu(null)
     setBranchOpen(false)
+    clearGitPreview.current?.()
   }
 
   /** Load the branch choices of one checkout; its history is the commit
@@ -804,8 +839,9 @@ export function GitLens(props: GitLensProps) {
   /** Lock one target's mutation and refresh even a partially failed sync. */
   const runAction = async (
     action: () => Promise<unknown>,
-    failure: (reason: unknown) => string = errorMessage,
+    failure: (reason: unknown) => GitActionFeedback = reason => ({ message: errorMessage(reason) }),
     onSuccess?: () => void,
+    pendingMessage?: string,
   ): Promise<void> => {
     if (actionLock.current !== null) return
     const lock = Symbol()
@@ -813,12 +849,12 @@ export function GitLens(props: GitLensProps) {
     const generation = scopeGen.current
     const sessionId = scope.sessionId
     setBusy(true)
-    setActionError(null)
+    setActionFeedback(pendingMessage === undefined ? null : { message: pendingMessage, kind: 'loading' })
     try {
       await action()
       if (generation === scopeGen.current) onSuccess?.()
     } catch (reason) {
-      if (generation === scopeGen.current) setActionError(failure(reason))
+      if (generation === scopeGen.current) setActionFeedback(failure(reason))
     } finally {
       // A Pull can succeed before Push fails: refresh on failure too.
       invalidateGitStatus(sessionId)
@@ -831,12 +867,9 @@ export function GitLens(props: GitLensProps) {
     }
   }
 
-  const stageError = (reason: unknown): string => t('changesStageFailed', { message: errorMessage(reason) })
-
-  /** The remote actions prepend their own label: git's message for a missing
-   *  upstream or a diverged branch says nothing about which button ran. */
-  const pushError = (reason: unknown): string => `${t('pushError')}: ${errorMessage(reason)}`
-  const pullError = (reason: unknown): string => `${t('pullError')}: ${errorMessage(reason)}`
+  const stageError = (reason: unknown): GitActionFeedback => ({
+    message: t('changesStageFailed', { message: errorMessage(reason) }),
+  })
 
   const stageEntry = (path: string | undefined, staged: boolean, merge = false): void => {
     const gitScope = gitScopeNow()
@@ -863,7 +896,7 @@ export function GitLens(props: GitLensProps) {
     setCommitting(true)
     void runAction(
       () => api.gitCommit(gitScopeNow(), message, selectedWorktree),
-      errorMessage,
+      undefined,
       () => { writeDraft('') },
     )
   }
@@ -882,16 +915,16 @@ export function GitLens(props: GitLensProps) {
     actionLock.current = lock
     const generation = scopeGen.current
     setSuggesting(true)
-    setActionError(null)
+    setActionFeedback(null)
     try {
       const { message } = await api.gitSuggestMessage(gitScopeNow(), isZh() ? 'zh' : 'en', selectedWorktree)
       if (generation === scopeGen.current) writeDraft(message)
     } catch (reason) {
       if (generation !== scopeGen.current) return
       if (reason instanceof SidebarApiError && reason.code === 'git-suggest-empty') {
-        setActionError(t('suggestCommitEmpty'))
+        setActionFeedback({ message: t('suggestCommitEmpty') })
       } else {
-        setActionError(`${t('suggestCommitError')}: ${errorMessage(reason)}`)
+        setActionFeedback({ message: `${t('suggestCommitError')}: ${errorMessage(reason)}` })
       }
     } finally {
       if (actionLock.current === lock) {
@@ -901,27 +934,33 @@ export function GitLens(props: GitLensProps) {
     }
   }
 
-  /** Push the selected checkout's branch. Local commits and the remote ride the
-   *  SAME status line as every other git action — the failures share one cause
-   *  (no upstream, auth, divergence), so a second error channel would only
-   *  split the user's attention. */
-  const push = (): void => {
-    void runAction(() => api.gitPush(gitScopeNow(), selectedWorktree), pushError)
+  const fetchUpdates = (): void => {
+    void runAction(
+      () => api.gitFetch(gitScopeNow(), selectedWorktree),
+      reason => remoteFailure('gitFetchError', reason),
+      () => { setActionFeedback({ message: t('gitFetchDone'), kind: 'hint' }) },
+      t('gitFetchPending'),
+    )
   }
 
-  /** Pull into the selected checkout (fast-forward only host-side). */
+  const push = (): void => {
+    void runAction(() => api.gitPush(gitScopeNow(), selectedWorktree), reason => remoteFailure('pushError', reason))
+  }
+
   const pull = (): void => {
-    void runAction(() => api.gitPull(gitScopeNow(), selectedWorktree), pullError)
+    void runAction(() => api.gitPull(gitScopeNow(), selectedWorktree), reason => remoteFailure('pullError', reason))
   }
 
   const sync = (): void => {
     if (!canSync) return
     const gitScope = gitScopeNow()
     const target = selectedWorktree
+    let failureLabel: 'pullError' | 'pushError' = 'pullError'
     void runAction(async () => {
-      try { await api.gitPull(gitScope, target) } catch (reason) { throw new Error(pullError(reason), { cause: reason }) }
-      try { await api.gitPush(gitScope, target) } catch (reason) { throw new Error(pushError(reason), { cause: reason }) }
-    })
+      await api.gitPull(gitScope, target)
+      failureLabel = 'pushError'
+      await api.gitPush(gitScope, target)
+    }, reason => remoteFailure(failureLabel, reason))
   }
 
   /** Switching the selected checkout changes which rows are legitimate to act
@@ -961,7 +1000,10 @@ export function GitLens(props: GitLensProps) {
     try {
       await api.gitCheckout(gitScopeNow(), branch, selectedWorktree)
       invalidateGitStatus(scope.sessionId)
-      if (generation === scopeGen.current) await refresh(false)
+      if (generation === scopeGen.current) {
+        clearGitPreview.current?.()
+        await refresh(false)
+      }
     } catch (reason) {
       if (generation === scopeGen.current) setViewError(`${t('checkoutError')}: ${errorMessage(reason)}`)
     } finally {
@@ -984,15 +1026,41 @@ export function GitLens(props: GitLensProps) {
     void runAction(pending.onConfirm)
   }
 
-  /** Arm the confirmation for one unstaged row's discard. The same dialog the
-   *  row menu arms: a destructive worktree write always asks first, and the
-   *  description names the path and says the change is not recoverable. */
-  const discardEntry = (node: ChangeFile): void => {
+  /** Arm the confirmation for a selected worktree discard. A path narrows to
+   *  that file or directory; absent means the whole unstaged group. Tracked
+   *  paths restore from the index, untracked paths are deleted, and the
+   *  description names every destructive scope the confirmation covers. */
+  const discardPaths = (path?: string): void => {
+    if (busy || suggesting) return
+    // With conflicts present, a directory/all discard could overlap the
+    // unmerged rows git must resolve; an exact worktree file still discards.
+    if (path === undefined
+      ? mergeEntries.length > 0
+      : mergeEntries.some(entry => entry.path === path || entry.path.startsWith(`${path}/`))) return
+    const rows = unstagedEntries.filter(entry => path === undefined || entry.path === path || entry.path.startsWith(`${path}/`))
+    if (rows.length === 0) return
+    const tracked = rows.filter(entry => entry.xy !== '??').map(entry => entry.path)
+    const untracked = rows.filter(entry => entry.xy === '??').map(entry => entry.path)
+    let description = t('discardAllDesc')
+    if (path !== undefined) {
+      const trackedDescription = t('discardDesc', { path })
+      const untrackedDescription = t('discardUntrackedDesc', { path })
+      description = tracked.length === 0 ? untrackedDescription : trackedDescription
+      if (tracked.length > 0 && untracked.length > 0) description = `${trackedDescription} ${untrackedDescription}`
+    }
+    const gitScope = gitScopeNow()
+    const target = selectedWorktree
+    const generation = scopeGen.current
     runConfirmed({
       title: t('discardTitle'),
-      description: t('discardDesc', { path: node.path }),
+      description,
       confirmLabel: t('discard'),
-      onConfirm: () => api.gitDiscard(gitScopeNow(), node.path, selectedWorktree),
+      onConfirm: async () => {
+        for (const file of tracked) await api.gitDiscard(gitScope, file, target)
+        for (const file of untracked) await api.gitDiscardUntracked(gitScope, file, target)
+        if (generation === scopeGen.current && selectedRef?.kind === 'worktree' && !selectedRef.staged
+          && rows.some(entry => entry.path === selectedRef.path)) clearGitPreview.current?.()
+      },
     })
   }
 
@@ -1099,7 +1167,7 @@ export function GitLens(props: GitLensProps) {
   const rowActions = useRef({
     preview: (_node: ChangeFile, _staged: boolean): void => { /* replaced below */ },
     stage: (_path: string, _staged: boolean, _merge?: boolean): void => { /* replaced below */ },
-    discard: (_node: ChangeFile): void => { /* replaced below */ },
+    discard: (_path: string): void => { /* replaced below */ },
   })
   useEffect(() => {
     rowActions.current = {
@@ -1107,7 +1175,7 @@ export function GitLens(props: GitLensProps) {
         onPreview(worktreeRefOf(node.path, isUntrackedStatus(node.status), staged, chosenPathRef.current, repoRootRef.current))
       },
       stage: (path, staged, merge) => { stageEntry(path, staged, merge) },
-      discard: (node) => { discardEntry(node) },
+      discard: (path) => { discardPaths(path) },
     }
   })
 
@@ -1118,13 +1186,13 @@ export function GitLens(props: GitLensProps) {
   const stagePath = useCallback((path: string, staged: boolean, merge = false): void => {
     rowActions.current.stage(path, staged, merge)
   }, [])
-  const discardFile = useCallback((node: ChangeFile): void => {
-    rowActions.current.discard(node)
+  const discardPath = useCallback((path: string): void => {
+    rowActions.current.discard(path)
   }, [])
   const openRowMenu = useCallback((event: MouseEvent, node: ChangeFile, staged: boolean): void => {
     event.preventDefault()
     event.stopPropagation()
-    setFileMenu({ path: node.path, staged, untracked: isUntrackedStatus(node.status), x: event.clientX, y: event.clientY })
+    setFileMenu({ path: node.path, staged, x: event.clientX, y: event.clientY })
   }, [])
 
   /** Indent the content, not its container: hover and selection stay full-width. */
@@ -1140,7 +1208,7 @@ export function GitLens(props: GitLensProps) {
       onPreview={previewFile}
       onContextMenu={openRowMenu}
       onToggleStage={stagePath}
-      onDiscard={discardFile}
+      onDiscard={discardPath}
     />
   )
 
@@ -1150,7 +1218,8 @@ export function GitLens(props: GitLensProps) {
     return (
       <div key={`dir:${key}`}>
         <DirRow row={node} depth={depth} folderGlyph={folderGlyph} staged={staged}
-          open={open} busy={busy || suggesting} merge={merge} onToggle={toggleDir} onToggleStage={stagePath} />
+          open={open} busy={busy || suggesting} merge={merge} onToggle={toggleDir} onToggleStage={stagePath}
+          onDiscard={discardPath} />
         {open && node.children.map(child => child.kind === 'dir'
           ? renderDir(child, staged, merge, depth + 1) : renderFile(child, staged, depth + 1))}
       </div>
@@ -1174,6 +1243,10 @@ export function GitLens(props: GitLensProps) {
           count={<span className={css.countPill} data-count={rows.length}>{rows.length.toLocaleString()}</span>}
           actions={<>
             {totals !== undefined && totals.files > 0 && <PlusMinus additions={totals.additions} deletions={totals.deletions} note="group" />}
+            {!busy && !suggesting && !staged && !merge && <IconButton className={css.headerAction} size="sm"
+              danger data-action="discard"
+              label={t('discard')} icon={<IconTrashOutlineRegular size={12} />}
+              onClick={() => { discardPaths() }} />}
             <IconButton className={css.headerAction} size="sm" disabled={busy || suggesting}
               label={staged ? t('unstageAll') : t('stageAll')}
               icon={staged ? MINUS_ICON : <IconPlusOutlineRegular size={12} />}
@@ -1200,7 +1273,18 @@ export function GitLens(props: GitLensProps) {
               void runAction(() => api.gitInit(scope.cwd === undefined ? { sessionId: scope.sessionId } : { sessionId: scope.sessionId, cwd: scope.cwd }))
             }}>{t('initRepo')}</ActionButton>
           </Notice>
-          {actionError !== null && <Notice kind="error" role="alert">{actionError}</Notice>}
+          {actionFeedback !== null && <Notice kind={actionFeedback.kind ?? 'error'} tone="inline"
+            role="presentation" className={css.actionFeedback}>
+            <div className={css.actionFeedbackText}>
+              <div role={actionFeedback.kind === undefined ? 'alert' : 'status'}>{actionFeedback.message}</div>
+              {actionFeedback.details !== undefined && <details className={css.actionDetails}>
+                <summary>{t('gitErrorDetails')}</summary>
+                <pre tabIndex={0}>{actionFeedback.details}</pre>
+              </details>}
+            </div>
+            <IconButton size="sm" icon={<IconCloseFillRegular size={12} />} label={t('dismiss')}
+              onClick={() => { setActionFeedback(null) }} />
+          </Notice>}
         </>}
         {snapshot?.truncated === true && <Notice kind="warn">{t('statusTruncated')}</Notice>}
 
@@ -1251,6 +1335,7 @@ export function GitLens(props: GitLensProps) {
                       setMoreMenu({ x: rect.right, y: rect.top })
                     }} />}
                   items={[
+                    { id: 'fetch', label: t('gitFetch'), disabled: busy || suggesting },
                     { id: 'pull', label: t('pull'), disabled: busy || suggesting || snapshot?.detached === true },
                     { id: 'push', label: t('push'), disabled: busy || suggesting || snapshot?.detached === true },
                     ...(repoChoices.length > 1 ? [{ id: 'repos', label: t('gitRepository'),
@@ -1266,7 +1351,8 @@ export function GitLens(props: GitLensProps) {
                   ]}
                   onSelect={id => {
                     setMoreMenu(null)
-                    if (id === 'push') push()
+                    if (id === 'fetch') fetchUpdates()
+                    else if (id === 'push') push()
                     else if (id === 'pull') pull()
                     else if (id.startsWith('repo:')) chooseRepo(id.slice(5))
                     else if (id.startsWith('worktree:')) chooseWorktree(id.slice(9))
@@ -1280,7 +1366,7 @@ export function GitLens(props: GitLensProps) {
                     value={commitMsg} disabled={busy || suggesting} aria-busy={busy || suggesting}
                     data-message-busy={suggesting || committing ? 'true' : undefined}
                     aria-label={messagePlaceholder} rows={1}
-                    onChange={event => { writeDraft(event.currentTarget.value); setActionError(null) }}
+                    onChange={event => { writeDraft(event.currentTarget.value); setActionFeedback(null) }}
                     onKeyDown={event => {
                       if (event.nativeEvent.isComposing) return
                       if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') { event.preventDefault(); commit() }
@@ -1313,9 +1399,11 @@ export function GitLens(props: GitLensProps) {
                 content: (
 <section className={graphOpen ? css.graphSection : undefined} data-scm-section="graph">
           <WorkbenchSection title={t('gitGraph')} open={graphOpen} onOpenChange={setGraphOpen} headerClassName={css.scmHeader}
-            actions={<GraphBranchPicker branches={graphBranches}
-              currentBranch={typeof snapshot?.branch === 'string' && snapshot.branch !== '' ? snapshot.branch : undefined}
-              value={graphBranch} onChange={value => { setGraphBranch(value); props.onClearPreview?.() }} />}
+            actions={graphDirection === undefined
+              ? <GraphBranchPicker branches={graphBranches}
+                currentBranch={typeof snapshot?.branch === 'string' && snapshot.branch !== '' ? snapshot.branch : undefined}
+                value={graphBranch} onChange={value => { setGraphBranch(value); props.onClearPreview?.() }} />
+              : undefined}
             className={css.graphWorkbench} bodyClassName={css.graphArea}>
           {graphOpen && <div data-scm-graph className={css.graphArea}>
             <GitGraphSection
@@ -1327,6 +1415,12 @@ export function GitLens(props: GitLensProps) {
               worktree={selectedWorktree}
               visible={visible && active && graphOpen}
               refreshTick={graphRefresh}
+              upstreamReady={snapshot !== null}
+              currentBranch={snapshot?.branch}
+              upstream={snapshot?.upstream !== undefined && snapshot.ahead !== undefined && snapshot.behind !== undefined
+                ? { name: snapshot.upstream, ahead: snapshot.ahead, behind: snapshot.behind }
+                : undefined}
+              onDirectionChange={setGraphDirection}
               selectedRef={selectedRef}
               onPreview={props.onGraphPreview ?? onPreview}
               onClearPreview={() => { props.onClearPreview?.() }}
@@ -1345,10 +1439,17 @@ export function GitLens(props: GitLensProps) {
 
       {/* A sibling of the scroller: usable even with both sections folded. */}
       {isRepo && <div className={css.gitFooter} data-git-footer>
-        {actionError !== null && <Notice kind="error" tone="inline" role="alert" className={css.actionError}>
-          <span className={css.actionErrorText}>{actionError}</span>
+        {actionFeedback !== null && <Notice kind={actionFeedback.kind ?? 'error'} tone="inline"
+          role="presentation" className={css.actionFeedback}>
+          <div className={css.actionFeedbackText}>
+            <div role={actionFeedback.kind === undefined ? 'alert' : 'status'}>{actionFeedback.message}</div>
+            {actionFeedback.details !== undefined && <details className={css.actionDetails}>
+              <summary>{t('gitErrorDetails')}</summary>
+              <pre tabIndex={0}>{actionFeedback.details}</pre>
+            </details>}
+          </div>
           <IconButton size="sm" icon={<IconCloseFillRegular size={12} />} label={t('dismiss')}
-            onClick={() => { setActionError(null) }} />
+            onClick={() => { setActionFeedback(null) }} />
         </Notice>}
         <div className={css.footerRow} data-footer-row>
           <Menu open={branchOpen} onClose={() => { setBranchOpen(false) }} portal compact side="top" autoFocus
@@ -1388,7 +1489,7 @@ export function GitLens(props: GitLensProps) {
           fileMenu?.staged === true
             ? { id: 'stage', label: t('unstage'), icon: <IconTrashOutlineRegular size={14} /> }
             : { id: 'stage', label: t('stage'), icon: <IconPlusOutlineRegular size={14} /> },
-          ...(fileMenu !== null && !fileMenu.untracked
+          ...(fileMenu !== null && !fileMenu.staged
             ? [{ id: 'discard', label: t('discard'), icon: <IconTrashOutlineRegular size={14} />, danger: true }]
             : []),
           { type: 'separator', id: 'sep1' },
@@ -1411,12 +1512,7 @@ export function GitLens(props: GitLensProps) {
             return
           }
           if (id === 'discard') {
-            runConfirmed({
-              title: t('discardTitle'),
-              description: t('discardDesc', { path: target.path }),
-              confirmLabel: t('discard'),
-              onConfirm: () => api.gitDiscard(gitScopeNow(), target.path, selectedWorktree),
-            })
+            discardPaths(target.path)
             return
           }
           if (id === 'relative') {

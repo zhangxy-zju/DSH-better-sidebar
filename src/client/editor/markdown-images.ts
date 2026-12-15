@@ -30,12 +30,34 @@
  * `<img>` has no protocol vocabulary to satisfy.
  */
 
-import type { MarkdownPathImages } from '@deepseek-ai/dsh-client-ui-primitives/client'
+import type { MarkdownDelegate, MarkdownPathImages } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { SessionScope } from '../shell/api.ts'
 import { hostHttpBase } from '../shell/desktop-env.ts'
 import { hostRouteUrl } from '../shell/host-route-url.ts'
+import { t } from '../locales/index.ts'
 import { maskCodeRegions } from './markdown-code.ts'
 import { isAbsolutePath } from '../explorer/paths.ts'
+
+/** Enable the host lightbox for inline images using the surface's existing image URLs. */
+export function createMarkdownImagePreview(reportFailure: () => void = () => {}): NonNullable<MarkdownDelegate['fileImages']> {
+  return {
+    // The browser handles image drags without a prepared file or transfer payload.
+    fileDrag: {
+      prepare: async () => ({ start: () => true, release: () => {} }),
+      reportFailure,
+    },
+    // Inline sources already resolve through pathImages or the transcript rewrite.
+    // Decline file links here so they keep their own navigation and hover behavior.
+    resolve: () => undefined,
+    labels: {
+      open: t('sideChatImageOpen'),
+      loading: t('sideChatImageLoading'),
+      failed: t('sideChatImageFailed'),
+      dialog: t('sideChatImageDialog'),
+      close: t('sideChatImageClose'),
+    },
+  }
+}
 
 /**
  * True for a destination that is a remote URL — an absolute `scheme:` URL

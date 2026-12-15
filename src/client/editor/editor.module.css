@@ -240,6 +240,18 @@
   font: var(--dsw-font-xs-13);
 }
 
+/* Keep Markdown image buttons in the document flow at the image's own size.
+   The host's thumbnail dimensions are intended for chat. */
+.editorMd button[type="button"][aria-label]:has(> img:only-child) {
+  display: block;
+  width: fit-content;
+}
+
+.editorMd button[type="button"][aria-label] > img:only-child {
+  max-width: 100%;
+  max-height: none;
+}
+
 .editorMd :global(.md-code-block:not([data-mermaid-processed])) > :global(div):first-child {
   position: static;
   z-index: auto;

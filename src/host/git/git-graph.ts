@@ -3,9 +3,11 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import { createHash } from 'node:crypto'
 import { GitCommandError, repoRoot } from './git.ts'
-import type { GitGraphBranch, GitGraphEntry, GitGraphOptions, GitGraphResult } from '../../shared/git-types.ts'
+import type {
+  GitGraphBranch, GitGraphEntry, GitGraphOptions, GitGraphResult, GitHistoryOptions, GitHistoryResult,
+} from '../../shared/git-types.ts'
 
-export type { GitGraphBranch, GitGraphEntry, GitGraphOptions, GitGraphResult }
+export type { GitGraphBranch, GitGraphEntry, GitGraphOptions, GitGraphResult, GitHistoryOptions, GitHistoryResult }
 
 const MAX_OUTPUT = 8 * 1024 * 1024
 const MAX_OFFSET = 10_000
@@ -16,6 +18,8 @@ const OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/
 const fail = (message: string, code = 'bad-request'): never => {
   throw new GitCommandError(message, code, 'graph')
 }
+const notGitRepository = (error: unknown): boolean =>
+  error instanceof GitCommandError && /^fatal: not a git repository(?: \(|:)/.test(error.message)
 
 /** Separate read-only runner: bounded buffers, no prompts/lazy network fetches,
  * replacement objects or optional index writes. Never pass client revisions. */
@@ -88,12 +92,39 @@ async function snapshotOf(root: string, branch: string | undefined) {
   return { branches, fingerprint, tips, decorations, selected }
 }
 
-/** 计算线性历史的状态指纹，限制引用输出与浅克隆边界文件的大小。 */
-async function historySnapshot(root: string): Promise<string> {
-  const refs = await readGit(root, ['for-each-ref', '--sort=refname', '--format=%(refname)%00%(objectname)'])
-  const lines = refs.trimEnd().split('\n').filter(Boolean)
-  if (lines.length > MAX_HISTORY_REFS) fail('Too many references to safely snapshot history (limit 100000)', 'graph-limit')
-  const head = (await readGit(root, ['rev-parse', '--verify', '--quiet', 'HEAD'], true)).trim()
+async function upstreamRefOf(root: string): Promise<string> {
+  try {
+    return (await readGit(root, ['rev-parse', '--symbolic-full-name', '--verify', '--quiet', '@{upstream}'], true)).trim()
+  } catch (error) {
+    // Older Git versions can emit these diagnostics even with --quiet.
+    if (error instanceof GitCommandError && /^fatal: (?:HEAD does not point to a branch|no upstream configured for branch |no such branch: |upstream branch .* not stored as a remote-tracking branch)/.test(error.message)) return ''
+    throw error
+  }
+}
+
+/** Snapshot the inputs that affect the requested history, including shallow boundaries. */
+async function historySnapshot(root: string, direction: GitHistoryOptions['direction']) {
+  let refs: string[] | undefined
+  if (direction === undefined) {
+    const raw = await readGit(root, ['for-each-ref', '--sort=refname', '--format=%(refname)%00%(objectname)'])
+    refs = raw.trimEnd().split('\n').filter(Boolean)
+    if (refs.length > MAX_HISTORY_REFS) fail('Too many references to safely snapshot history (limit 100000)', 'graph-limit')
+  }
+  const branch = direction === undefined ? undefined : (await readGit(root, ['symbolic-ref', '--quiet', 'HEAD'], true)).trim()
+  const headRev = direction === undefined ? 'HEAD' : 'HEAD^{commit}'
+  const head = (await readGit(root, ['rev-parse', '--verify', '--quiet', headRev], true)).trim()
+  const upstreamRef = branch && head ? await upstreamRefOf(root) : undefined
+  if (upstreamRef && !upstreamRef.startsWith('refs/')) fail('Invalid Git upstream reference', 'git-error')
+  const upstream = upstreamRef
+    ? (await readGit(root, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${upstreamRef}^{commit}`], true)).trim()
+    : undefined
+  let revisions: string[] | undefined
+  if (direction === undefined) {
+    revisions = ['--branches', '--remotes', 'HEAD']
+  } else if (head && upstream) {
+    if (!OID.test(head) || !OID.test(upstream)) fail('Invalid Git history revision', 'git-error')
+    revisions = [direction === 'incoming' ? `${head}..${upstream}` : `${upstream}..${head}`]
+  }
   const shallowPath = (await readGit(root, ['rev-parse', '--git-path', 'shallow'])).trim()
   let shallow: string | null = null
   try {
@@ -103,14 +134,14 @@ async function historySnapshot(root: string): Promise<string> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
   }
-  return createHash('sha256').update(JSON.stringify({ root, refs: lines, head, shallow })).digest('hex')
+  const fingerprint = createHash('sha256').update(JSON.stringify({ root, refs, head, shallow, direction, branch, upstreamRef, upstream })).digest('hex')
+  return { fingerprint, revisions }
 }
 
-export interface GitHistoryOptions { cursor?: string; count?: number }
-export interface GitHistoryResult { isRepo: boolean; root?: string; entries: GitGraphEntry[]; hasMore: boolean; nextCursor?: string; snapshot: string }
-
-/** 图形界面超过分支上限时读取提交列表，并校验引用、HEAD 和浅克隆边界。 */
+/** Read linear fallback history or the checked-out branch's exclusive upstream commits. */
 export async function gitHistory(cwd: string, options: GitHistoryOptions = {}, selectedRepo?: string): Promise<GitHistoryResult> {
+  const { direction } = options
+  if (direction !== undefined && direction !== 'incoming' && direction !== 'outgoing') fail('Invalid history direction')
   const count = options.count ?? 50
   if (!Number.isSafeInteger(count) || count < 1) fail('Invalid history count')
   const limit = Math.min(count, 200)
@@ -123,11 +154,20 @@ export async function gitHistory(cwd: string, options: GitHistoryOptions = {}, s
       cursor = parsed
     } catch { fail('Invalid history cursor') }
   }
-  const root = selectedRepo !== undefined ? await repoRoot(cwd, selectedRepo) : (await readGit(cwd, ['rev-parse', '--show-toplevel'])).trim()
-  const before = await historySnapshot(root)
-  if (cursor && cursor.fingerprint !== before) fail('History changed; refresh', 'graph-stale')
+  let root: string
+  try {
+    root = selectedRepo !== undefined ? await repoRoot(cwd, selectedRepo) : (await readGit(cwd, ['rev-parse', '--show-toplevel'])).trim()
+  } catch (error) {
+    // Status can discover a child repository before its checkout selector loads.
+    if (direction === undefined || !notGitRepository(error)) throw error
+    root = await repoRoot(cwd)
+  }
+  const { fingerprint, revisions } = await historySnapshot(root, direction)
+  if (cursor && cursor.fingerprint !== fingerprint) fail('History changed; refresh', 'graph-stale')
+  if (revisions === undefined) return fail('No upstream for the checked-out branch', 'graph-no-upstream')
   const offset = cursor?.offset ?? 0
-  const output = await readGit(root, ['log', '--branches', '--remotes', 'HEAD', '--topo-order', '--no-decorate', '--no-show-signature', '--encoding=UTF-8', `--max-count=${limit + 1}`, `--skip=${offset}`, '--format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00', '--'])
+  const output = await readGit(root, ['log', '--topo-order', '--no-decorate', '--no-show-signature', '--encoding=UTF-8',
+    `--max-count=${limit + 1}`, `--skip=${offset}`, '--format=%H%x00%P%x00%an%x00%ai%x00%s%x00%B%x00', ...revisions, '--'])
   const fields = output.split('\0')
   const entries: GitGraphEntry[] = []
   for (let i = 0; i + 5 < fields.length; i += 6) {
@@ -135,11 +175,11 @@ export async function gitHistory(cwd: string, options: GitHistoryOptions = {}, s
     if (!OID.test(hashFull) || parents.some(parent => !OID.test(parent))) fail('Invalid Git history output', 'git-error')
     entries.push({ hash: hashFull.slice(0, 7), hashFull, parents, author: fields[i + 2]!, date: fields[i + 3]!, subject: fields[i + 4]!, message: fields[i + 5]!, refs: [] })
   }
-  if (await historySnapshot(root) !== before) fail('History changed; refresh', 'graph-stale')
+  if ((await historySnapshot(root, direction)).fingerprint !== fingerprint) fail('History changed; refresh', 'graph-stale')
   const hasMore = entries.length > limit
   if (hasMore && offset + limit > MAX_OFFSET) fail('History limit reached (10000)', 'graph-limit')
-  return { isRepo: true, root, entries: entries.slice(0, limit), hasMore, snapshot: before,
-    ...(hasMore ? { nextCursor: Buffer.from(JSON.stringify({ version: 1, fingerprint: before, offset: offset + limit })).toString('base64url') } : {}) }
+  return { isRepo: true, root, entries: entries.slice(0, limit), hasMore, snapshot: fingerprint,
+    ...(hasMore ? { nextCursor: Buffer.from(JSON.stringify({ version: 1, fingerprint, offset: offset + limit })).toString('base64url') } : {}) }
 }
 
 /** Immutable OID traversal + before/after ref fingerprints prevents concatenating

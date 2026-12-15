@@ -8,7 +8,7 @@ import type { SidebarHttpRequest, SidebarHttpResponse } from '../shared/context-
 // Value import for the error-class branch in writeError. git.ts imports only
 // node builtins, so this introduces no cycle; wire.ts is host-half only and is
 // never reachable from the browser bundle.
-import { GitCommandError } from './git/git.ts'
+import { GitCommandError, GitPullError } from './git/git.ts'
 // This is the shared clue-error module, externalized from the host bundle onto
 // the public `./clues` artifact (see tsdown.config.ts): the host and external
 // source plugins must share ONE ClueError class, or `instanceof` loses the
@@ -28,8 +28,16 @@ export type SidebarErrorCode =
   | 'fs-directory'
   | 'fs-conflict'
   | 'git-error'
+  | 'git-hunk-stale'
+  | 'git-discard-stale'
+  | 'git-pull-local-changes'
+  | 'git-pull-untracked-files'
+  | 'git-pull-working-tree'
+  | 'git-pull-diverged'
+  | 'git-pull-no-upstream'
   | 'graph-stale'
   | 'graph-limit'
+  | 'graph-no-upstream'
   | 'git-suggest-empty'
   | 'git-suggest-error'
   | 'job-error'
@@ -219,10 +227,10 @@ export function writeError(res: SidebarHttpResponse, error: unknown): void {
   // copy the client already knows how to render; `not-repo` carries its own
   // code (409) so that path is reachable at all.
   if (error instanceof GitCommandError) {
-    const notRepo = error.code === 'not-repo'
-    writeJson(res, notRepo ? 409 : 400, {
+    const conflict = error instanceof GitPullError || error.code === 'not-repo'
+    writeJson(res, conflict ? 409 : 400, {
       ok: false,
-      error: { code: notRepo ? 'not-repo' : 'git-error', message: error.message },
+      error: { code: conflict ? error.code : 'git-error', message: error.message },
     })
     return
   }

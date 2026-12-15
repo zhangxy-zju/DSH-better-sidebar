@@ -58,3 +58,19 @@ export interface GitGraphResult {
   nextCursor?: string
   snapshot: string
 }
+
+export interface GitHistoryOptions {
+  cursor?: string
+  count?: number
+  /** Exclusive commits on either side of the checked-out branch's upstream. */
+  direction?: 'incoming' | 'outgoing'
+}
+
+export interface GitHistoryResult {
+  isRepo: boolean
+  root?: string
+  entries: GitGraphEntry[]
+  hasMore: boolean
+  nextCursor?: string
+  snapshot: string
+}

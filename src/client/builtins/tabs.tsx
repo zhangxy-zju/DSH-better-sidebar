@@ -122,7 +122,7 @@ export function builtinTabs(ctx: Context): readonly TabDescriptor[] {
           <OpenWithSettings pluginSettings={pluginSettings} updatePluginSetting={updatePluginSetting} />
         ),
       },
-      component: ({ ctx, store, scope, tab, visible, expanded, revealed, onToggleDir, onReferenceFile, onAddToConversation }) => (
+      component: ({ ctx, store, scope, tab, visible, expanded, revealed, onToggleDir, onRevealFile, onReferenceFile, onAddToConversation }) => (
         <EditorHost
           ctx={ctx}
           store={store}
@@ -132,6 +132,7 @@ export function builtinTabs(ctx: Context): readonly TabDescriptor[] {
           expanded={expanded ?? []}
           revealed={revealed ?? []}
           onToggleDir={onToggleDir ?? (() => { /* no-op */ })}
+          onRevealFile={onRevealFile}
           onReferenceFile={onReferenceFile ?? (() => { /* no-op */ })}
           onAddToConversation={onAddToConversation}
         />

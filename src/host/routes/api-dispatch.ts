@@ -33,6 +33,9 @@ import {
   truncateDiff,
 } from '../git/commit-message.ts'
 import { gitGraph, gitHistory, type GitHistoryOptions } from '../git/git-graph.ts'
+import { discardDiffHunk } from '../git/git-hunk-discard.ts'
+import { applyDiffHunk, readHunkDiff } from '../git/git-hunks.ts'
+import { discardUntracked } from '../git/git-discard.ts'
 import {
   conversationModelRoute,
   defaultModelRoute,
@@ -305,10 +308,35 @@ export function buildApi(
     },
     'git.diff': async (payload) => {
       const { cwd } = await gitCwdOf(payload)
-      const record = payload as { path?: unknown; staged?: unknown }
+      const record = payload as { path?: unknown; staged?: unknown; includeHunks?: unknown }
       const repoRoot = selectedRepoOf(payload)
       const path = record.path === undefined ? undefined : await resolveStatusPath(cwd, requireString(payload, 'path'), repoRoot)
-      return { diff: await git.diff(cwd, path, record.staged === true, repoRoot) }
+      const staged = record.staged === true
+      if (path !== undefined && record.includeHunks === true) return readHunkDiff(cwd, path, staged, repoRoot)
+      return { diff: await git.diff(cwd, path, staged, repoRoot) }
+    },
+    'git.apply-hunk': async (payload) => {
+      const record = payload as { staged?: unknown; hunkIndex?: unknown; discard?: unknown } | null
+      if (typeof record?.staged !== 'boolean' || typeof record.hunkIndex !== 'number'
+        || !Number.isSafeInteger(record.hunkIndex) || record.hunkIndex < 0
+        || (record.discard !== undefined && record.discard !== true)
+        || (record.discard === true && record.staged)) {
+        throw new SidebarError('bad-request', 'expected a revision, a hunk index, and an optional working-tree discard flag')
+      }
+      const { cwd } = await gitCwdOf(payload)
+      const repoRoot = selectedRepoOf(payload)
+      const path = await resolveStatusPath(cwd, requireString(payload, 'path'), repoRoot)
+      const snapshot = requireString(payload, 'hunkSnapshot')
+      try {
+        if (record.discard === true) await discardDiffHunk(cwd, path, snapshot, record.hunkIndex, repoRoot)
+        else await applyDiffHunk(cwd, path, record.staged, snapshot, record.hunkIndex, repoRoot)
+      } catch (error) {
+        if (error instanceof git.GitCommandError && (error.code === 'git-hunk-stale' || error.code === 'bad-request')) {
+          throw new SidebarError(error.code, error.message, error.code === 'git-hunk-stale' ? 409 : 400)
+        }
+        throw error
+      }
+      return { ok: true }
     },
     // The editor's change gutter asks for the WHOLE uncommitted change of one
     // file (worktree against HEAD, staged and unstaged together) — the two
@@ -344,6 +372,11 @@ export function buildApi(
     // checkout through gitCwdOf/selectedRepoOf like every other git route, and
     // both report git's own stderr: a missing upstream (push) or a diverged
     // branch (pull is --ff-only) is the user's to resolve in a terminal.
+    'git.fetch': async (payload) => {
+      const { cwd } = await gitCwdOf(payload)
+      await git.fetchRemote(cwd, selectedRepoOf(payload))
+      return { ok: true }
+    },
     'git.push': async (payload) => {
       const { cwd } = await gitCwdOf(payload)
       await git.push(cwd, selectedRepoOf(payload))
@@ -380,7 +413,7 @@ export function buildApi(
       const { cwd } = await gitCwdOf(payload)
       try { return await gitHistory(cwd, payload as GitHistoryOptions, selectedRepoOf(payload)) }
       catch (error) {
-        if (error instanceof git.GitCommandError && (error.code === 'graph-stale' || error.code === 'graph-limit' || error.code === 'bad-request')) {
+        if (error instanceof git.GitCommandError && (error.code === 'graph-stale' || error.code === 'graph-limit' || error.code === 'graph-no-upstream' || error.code === 'bad-request')) {
           throw new SidebarError(error.code, error.message, error.code === 'graph-stale' ? 409 : 400)
         }
         throw error
@@ -411,6 +444,20 @@ export function buildApi(
       const { cwd } = await gitCwdOf(payload)
       const repoRoot = selectedRepoOf(payload)
       await git.discard(cwd, await resolveStatusPath(cwd, requireString(payload, 'path'), repoRoot), repoRoot)
+      return { ok: true }
+    },
+    'git.discard-untracked': async (payload) => {
+      const { cwd } = await gitCwdOf(payload)
+      const selected = selectedRepoOf(payload)
+      const path = await resolveStatusPath(cwd, requireString(payload, 'path'), selected)
+      try {
+        await discardUntracked(cwd, path, selected)
+      } catch (error) {
+        if (error instanceof git.GitCommandError && error.code === 'git-discard-stale') {
+          throw new SidebarError('git-discard-stale', error.message, 409)
+        }
+        throw error
+      }
       return { ok: true }
     },
     'git.revert': async (payload) => {

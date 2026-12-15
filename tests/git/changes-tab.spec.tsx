@@ -653,8 +653,10 @@ describe('ChangesTab', () => {
       const footer = container.querySelector('[data-git-footer]')
       const input = container.querySelector('[data-message-box] textarea')
       expect(input).not.toBeNull()
-      expect(alert!.parentElement).toBe(footer)
-      expect(alert!.nextElementSibling).toBe(footer!.querySelector('[data-footer-row]'))
+      const feedback = alert!.closest('[data-kind="error"]')
+      expect(feedback).not.toBeNull()
+      expect(feedback!.parentElement).toBe(footer)
+      expect(feedback!.nextElementSibling).toBe(footer!.querySelector('[data-footer-row]'))
       expect(container.querySelector('[data-git-scroll]')!.contains(alert!)).toBe(false)
     } finally {
       act(() => { root.unmount() })

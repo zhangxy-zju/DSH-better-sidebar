@@ -153,7 +153,7 @@ it('keeps directory/all actions inside their group, including Merge directory fo
     expect(rows).toHaveLength(7)
     for (const directory of view.container.querySelectorAll('[data-dir]')) expect(directory.closest('[data-row]')!.querySelector('[data-count]')).toBeNull()
     for (const row of rows) {
-      // The trailing action is the LAST direct button: an unstaged tracked file
+      // The trailing action is the LAST direct button: an unstaged file
       // carries a discard button to its left (#1371), every other row only the
       // one stage action.
       const buttons = [...row.querySelectorAll<HTMLButtonElement>(':scope > button[aria-label]')]
@@ -161,7 +161,8 @@ it('keeps directory/all actions inside their group, including Merge directory fo
       expect(row.lastElementChild).toBe(action)
       const discard = row.querySelector<HTMLButtonElement>(`:scope > button[aria-label="${t('discard')}"]`)
       const discardable = row.closest('[data-group]')!.getAttribute('data-group') === 'unstaged'
-        && row.getAttribute('data-row') === 'src/partial.ts'
+        && (row.getAttribute('data-row') === 'src/partial.ts' || row.getAttribute('data-row') === 'new.ts'
+          || (row.getAttribute('data-row') === 'src' && row.querySelector('[data-dir="src"]') !== null))
       expect(discard === null).toBe(!discardable)
       expect(action.querySelector('svg')!.getAttribute('width')).toBe('12')
       expect(action.querySelector('svg')!.getAttribute('height')).toBe('12')
@@ -204,9 +205,9 @@ it('keeps directory/all actions inside their group, including Merge directory fo
 it('puts discard to the LEFT of stage on an unstaged row, behind one confirmation', async () => {
   // #1371: the row's actions are the Source Control pair — discard on the left,
   // stage on the right — and the destructive half asks first, because the
-  // worktree write is not recoverable. Untracked and unmerged paths get no
-  // discard at all: the backend restores from the INDEX, and neither has an
-  // index entry to restore.
+  // worktree write is not recoverable. A tracked path restores from the index;
+  // an untracked path is deleted after the same confirmation. Unmerged paths
+  // get no discard at all: git owns their resolution.
   const snapshot = () => ({
     ...tracked(),
     entries: [
@@ -240,8 +241,9 @@ it('puts discard to the LEFT of stage on an unstaged row, behind one confirmatio
     // The stage side keeps its own artwork: adding a neighbour never re-labels it.
     expect(glyphOf(pair[1]!)).toBe(PLUS_ICON)
 
-    // No discard where there is nothing to restore from the index.
-    expect(actions('unstaged', 'new.ts').map(button => button.getAttribute('aria-label'))).toEqual([t('stage')])
+    // An untracked path gets the same confirmation-gated discard pair; an
+    // unmerged path does not.
+    expect(actions('unstaged', 'new.ts').map(button => button.getAttribute('aria-label'))).toEqual([t('discard'), t('stage')])
     expect(actions('merge', 'conflict.ts').map(button => button.getAttribute('aria-label'))).toEqual([t('stage')])
     expect(actions('staged', 'src/partial.ts').map(button => button.getAttribute('aria-label'))).toEqual([t('unstage')])
 

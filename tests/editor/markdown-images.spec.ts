@@ -6,8 +6,9 @@
  * origin is cross-site and the Connection fence answers 403, so only a
  * page-base `dsh-app://app/api/file` URL renders there (see markdown-images.ts).
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import {
+  createMarkdownImagePreview,
   createMarkdownPathImages,
   desktopFileUrl,
   fileUrlToLocalPath,
@@ -24,6 +25,22 @@ const ORIGIN = 'http://127.0.0.1:3080'
 /** The desktop shell's page origin; the Host itself listens elsewhere. */
 const APP = 'dsh-app://app/'
 const scope: SessionScope = { sessionId: 'abc', cwd: '/repo' }
+
+describe('createMarkdownImagePreview', () => {
+  it('exposes the host lightbox labels and declines file-link resolution', () => {
+    const reportFailure = vi.fn()
+    const preview = createMarkdownImagePreview(reportFailure)
+    expect(preview.resolve('/repo/a.png')).toBeUndefined()
+    expect(preview.labels.open).toBeTruthy()
+    expect(preview.labels.loading).toBeTruthy()
+    expect(preview.labels.failed).toBeTruthy()
+    expect(preview.labels.dialog).toBeTruthy()
+    expect(preview.labels.close).toBeTruthy()
+    preview.fileDrag.reportFailure()
+    expect(reportFailure).toHaveBeenCalledTimes(1)
+    expect(preview.fileDrag.prepare).toBeTypeOf('function')
+  })
+})
 
 describe('markdownImageTarget', () => {
   it('resolves relative destinations against the opened file directory', () => {

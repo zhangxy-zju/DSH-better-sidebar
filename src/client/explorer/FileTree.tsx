@@ -43,7 +43,7 @@
  * (VSCode semantics — a drop on a file row targets its parent directory),
  * and `busy` gates new drags while one upload is in flight.
  */
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type KeyboardEvent, type MouseEvent, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import clsx from 'clsx'
 import {
@@ -1135,26 +1135,38 @@ export function FileTree(props: {
     onStale: retryDirs,
   })
 
+  // A reveal request must stay pending while its lazy level loads or its row
+  // waits to be selected, but ordinary expansion/listing updates after that
+  // request completes must not scroll the reader back to the highlighted row.
+  // revealPaths issues a fresh array even for the same path, so an explicit
+  // repeat remains a new request. Keep this effect before the scrolling one:
+  // React runs effects in declaration order within a commit.
+  const revealScrollPending = useRef(false)
+  useEffect(() => {
+    revealScrollPending.current = revealed.length > 0
+  }, [revealed])
+
   // Bring a "Show in folder" reveal into view: the ancestors expand above
   // (revealPaths), but the row may not be scrolled into sight — a reveal on
-  // a long tree should surface the highlighted file. Re-runs when the tree
-  // data or reveal set changes (the row appears after its level loads).
-  // Scrolls ONLY this tree's body: scrollIntoView would scroll every
-  // scrollable ancestor, and the clipping panel host
+  // a long tree should surface the highlighted file. Re-runs while the request
+  // is pending and the tree data or selection changes (the row may appear only
+  // after its level loads). Scrolls ONLY this tree's body: scrollIntoView would
+  // scroll every scrollable ancestor, and the clipping panel host
   // ([data-dsh-panel-host]) is still programmatically scrollable — a deep
   // reveal shifted the whole panel, tab bar included, out of the viewport.
   useEffect(() => {
-    if (revealed.length === 0 || propsRef.current.hidden === true) return
+    if (!revealScrollPending.current || revealed.length === 0 || propsRef.current.hidden === true) return
     const body = bodyRef.current
     if (body === null) return
-    const row = body.querySelector<HTMLElement>('[data-dsh-revealed]')
+    const row = body.querySelector<HTMLElement>('[data-dsh-revealed][data-dsh-selected]')
     if (row === null) return
     const bodyTop = body.getBoundingClientRect().top
     const rowRect = row.getBoundingClientRect()
     const target = body.scrollTop + (rowRect.top + rowRect.height / 2) - (bodyTop + body.clientHeight / 2)
     const max = Math.max(body.scrollHeight - body.clientHeight, 0)
+    revealScrollPending.current = false
     body.scrollTo({ top: Math.min(Math.max(target, 0), max), behavior: 'smooth' })
-  }, [revealed, data])
+  }, [revealed, data, props.hidden, selected])
 
   /** Copy `text`; on success flip the row's copied label for a moment. */
   const copyPath = useCallback((text: string, path: string): void => {
@@ -1218,6 +1230,14 @@ export function FileTree(props: {
     // The anchor stays put: a second Shift+click re-ranges from the same start.
     setSelection(next)
   }, [setSelection, toggleSelect])
+
+  // Ancestors and compact rows are navigation candidates only. The target can
+  // exist in the lazy level cache while still not being rendered (a deeper
+  // compact chain is loading), so exact current rows gate the final selection.
+  const revealTargetSet = useMemo(() => new Set(revealed), [revealed])
+  const revealTarget = visibleRowsRef.current.find(row => revealTargetSet.has(row.path)) ?? null
+  const revealSelectionRef = useRef<{ path: string; isDir: boolean } | null>(null)
+  const lastRevealedPathsRef = useRef<readonly string[]>([])
 
   const clearSelection = useCallback((): void => {
     if (selectedRef.current.size === 0) return
@@ -2068,6 +2088,20 @@ export function FileTree(props: {
     return rows
   }, [chainFor, data, entriesFor, expandedSet, root])
   visibleRowsRef.current = visibleRows
+  useLayoutEffect(() => {
+    if (lastRevealedPathsRef.current !== revealed) {
+      revealSelectionRef.current = null
+      lastRevealedPathsRef.current = revealed
+    }
+    if (revealSelectionRef.current === revealTarget) return
+    revealSelectionRef.current = revealTarget
+    if (revealTarget !== null) {
+      anchorRef.current = revealTarget.path
+      kindRef.current.set(revealTarget.path, revealTarget.isDir)
+      selectedRef.current = new Set([revealTarget.path])
+      setSelected(selectedRef.current)
+    }
+  }, [revealed, visibleRows, revealTarget])
 
   /**
    * Focus + select an inline editor once, on mount. The callback identity

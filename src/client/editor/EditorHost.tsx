@@ -25,6 +25,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { createElement } from 'react'
 import clsx from 'clsx'
+import { VscTarget } from 'react-icons/vsc'
 import { Button, IconCheckOutlineRegular, IconFolderOpenRegular, IconRefreshOutlineRegular, IconSearchOutlineRegular, writeClipboard } from '@deepseek-ai/dsh-client-ui-primitives/client'
 import type { Context } from '../../shared/context-types.ts'
 import type { EditLimitReason } from '../../shared/editor-limits.ts'
@@ -50,7 +51,7 @@ import { workspaceIdOfSession, workspaceLocationOf } from '../clues/workspace-id
 import type { ClueSelectionActionTarget } from '../clues/SelectionActions.tsx'
 import { clearRetargetedPath, closePathTabs, consumeRetargetedPath, pathTabKey, retargetPathTabs } from '../explorer/tree-mutations.ts'
 import type { EditorToolbarControls, EditorToolbarState, FileViewerDescriptor, TabActionDescriptor } from '../service.ts'
-import { firstLeaf, insertLeafAt, leafWithTab, mintTabId, type SidebarStore, type SidebarTab } from '../shell/state.ts'
+import { firstLeaf, insertLeafAt, leafWithTab, mintTabId, pathWithin, revealPaths, type SidebarStore, type SidebarTab } from '../shell/state.ts'
 import { ActionButton, IconButton, LoadingIndicator, Tabs, TextInput } from '../ui/index.ts'
 import css from './editor.module.css'
 
@@ -185,12 +186,14 @@ export function EditorHost(props: {
   expanded: string[]
   revealed: string[]
   onToggleDir: (path: string) => void
+  /** Native tabs reveal through their own view; the workbench uses the store. */
+  onRevealFile?: (path: string) => void
   onReferenceFile: (path: string, isDir: boolean) => void
   /** Append a row's absolute path to the composer draft (passed through to
    *  the explorer tree; absent → no "add to conversation" row). */
   onAddToConversation?: (path: string, isDir: boolean) => void
 }) {
-  const { ctx, store, scope, tab, expanded, revealed, onToggleDir, onReferenceFile, onAddToConversation } = props
+  const { ctx, store, scope, tab, expanded, revealed, onToggleDir, onRevealFile, onReferenceFile, onAddToConversation } = props
   const visible = props.visible !== false
   const path = tab.path ?? ''
   const title = tab.title
@@ -207,6 +210,7 @@ export function EditorHost(props: {
   // Manual refresh (issue #167): bumping the sequence re-runs the load effect
   // with the same path/scope — the only reload entry besides open/close.
   const [reloadSeq, setReloadSeq] = useState(0)
+  const [revealRevision, setRevealRevision] = useState(0)
 
   /**
    * External header buttons (feature `tabActions`). The registry lives on the
@@ -800,6 +804,7 @@ export function EditorHost(props: {
           cwd={folderRoot ?? scope.cwd}
           expanded={expanded}
           revealed={revealed}
+          revealRevision={revealRevision}
           onToggle={onToggleDir}
           onOpenFile={openFile}
           onOpenFileNewTab={openFileNewTab}
@@ -915,6 +920,22 @@ export function EditorHost(props: {
             title={t('refresh')}
             icon={<IconRefreshOutlineRegular size={14} />}
             onClick={refreshFile}
+          />
+        )}
+        {!showEmpty && (
+          <IconButton
+            size="sm"
+            label={t('revealCurrentFile')}
+            title={t('revealCurrentFile')}
+            disabled={!pathWithin(scope.cwd, path)}
+            icon={<VscTarget aria-hidden="true" size={14} />}
+            onClick={() => {
+              const target = resolveSidebarPath(scope.cwd, path)
+              patchMeta(ctx, tab, scope.sessionId, { treeOpen: true })
+              setRevealRevision(revision => revision + 1)
+              if (onRevealFile !== undefined) onRevealFile(target)
+              else store.reduce(state => revealPaths(state, scope.cwd, [target]))
+            }}
           />
         )}
         <IconButton
@@ -1055,6 +1076,7 @@ export function EditorHost(props: {
               cwd={scope.cwd}
               expanded={expanded}
               revealed={revealed}
+              revealRevision={revealRevision}
               onToggle={onToggleDir}
               onOpenFile={openFile}
               onOpenFileNewTab={openFileNewTab}

@@ -1,6 +1,6 @@
 {
   "name": "dsh-better-sidebar",
-  "version": "0.35.1",
+  "version": "0.35.1-reveal.1",
   "description": "A genuinely better sidebar & bottom workbench for DeepSeek Harness — an out-of-the-box dev workbench, deeply customizable in Settings → Side card with one-click fallback to official tabs.",
   "type": "module",
   "repository": {
@@ -190,6 +190,7 @@
     "@types/react-dom": "~18.3.1",
     "@types/ws": "^8.5.10",
     "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-webgl": "^0.19.0",
     "@xterm/xterm": "^6.0.0",
     "anser": "^2.3.5",
     "clsx": "^2.1.1",

@@ -99,11 +99,42 @@ const xterm = vi.hoisted(() => {
   class FakeFitAddon {
     proposeDimensions(): { cols: number; rows: number } | undefined { return fit.proposed }
   }
-  return { emulators, fit, FakeTerminal, FakeFitAddon }
+  const webgl = {
+    throwOnConstruct: false,
+    instances: [] as Array<{ disposed: number; triggerContextLoss: () => void }>,
+  }
+  class FakeWebglAddon {
+    private readonly record: { disposed: number; triggerContextLoss: () => void }
+    private listeners: Array<() => void> = []
+
+    constructor() {
+      if (webgl.throwOnConstruct) throw new Error('WebGL unavailable')
+      this.record = {
+        disposed: 0,
+        triggerContextLoss: () => {
+          for (const listener of [...this.listeners]) listener()
+        },
+      }
+      webgl.instances.push(this.record)
+    }
+
+    onContextLoss(listener: () => void): { dispose: () => void } {
+      this.listeners.push(listener)
+      return {
+        dispose: () => {
+          this.listeners = this.listeners.filter(item => item !== listener)
+        },
+      }
+    }
+
+    dispose(): void { this.record.disposed += 1 }
+  }
+  return { emulators, fit, webgl, FakeTerminal, FakeFitAddon, FakeWebglAddon }
 })
 
 vi.mock('@xterm/xterm', () => ({ Terminal: xterm.FakeTerminal }))
 vi.mock('@xterm/addon-fit', () => ({ FitAddon: xterm.FakeFitAddon }))
+vi.mock('@xterm/addon-webgl', () => ({ WebglAddon: xterm.FakeWebglAddon }))
 
 /** A snapshot store with the host's `SnapshotStore` read/subscribe face. */
 class FakeStore<T> {
@@ -261,6 +292,8 @@ async function flush(): Promise<void> {
 beforeEach(() => {
   xterm.emulators.length = 0
   xterm.fit.proposed = { cols: 100, rows: 30 }
+  xterm.webgl.instances.length = 0
+  xterm.webgl.throwOnConstruct = false
 })
 
 afterEach(() => {
@@ -681,5 +714,38 @@ describe('terminal-bottom: several terminals in one session (#774 follow-up)', (
     ])
     first.unmount()
     second.unmount()
+  })
+})
+
+describe('terminal-bottom: WebGL renderer with DOM fallback', () => {
+  afterEach(() => {
+    xterm.webgl.throwOnConstruct = false
+    xterm.webgl.instances.length = 0
+  })
+
+  it('attaches WebGL while visible, releases on hide, and falls back to DOM on context loss or error', async () => {
+    const terminals = new FakeTerminals()
+    const { ctx } = viewSetup(terminals)
+    const tab = bottomTab({ terminalInstance: 'webgl' })
+
+    const mounted = render(ctx, tab, true)
+    await flush()
+    expect(xterm.webgl.instances).toHaveLength(1)
+    expect(xterm.webgl.instances[0]!.disposed).toBe(0)
+
+    // Context loss disposes the WebGL addon cleanly without tearing down xterm.
+    act(() => { xterm.webgl.instances[0]!.triggerContextLoss() })
+    expect(xterm.webgl.instances[0]!.disposed).toBe(1)
+    expect(xterm.emulators.at(-1)?.disposed).toBe(false)
+
+    // Hiding then showing re-attaches WebGL cleanly; initialization error falls back silently.
+    mounted.rerender(createElement(TerminalBottomView, { ctx, scope: { sessionId: 's1' }, tab, visible: false }))
+    await flush()
+    xterm.webgl.throwOnConstruct = true
+    mounted.rerender(createElement(TerminalBottomView, { ctx, scope: { sessionId: 's1' }, tab, visible: true }))
+    await flush()
+    expect(xterm.emulators.at(-1)?.disposed).toBe(false)
+
+    mounted.unmount()
   })
 })

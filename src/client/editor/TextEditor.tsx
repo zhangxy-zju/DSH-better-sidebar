@@ -31,7 +31,7 @@ import {
 import { api, htmlUrl, SidebarApiError } from '../shell/api.ts'
 import { hostHttpBase } from '../shell/desktop-env.ts'
 import { markdownPreviewSource } from './markdown-frontmatter.ts'
-import { createMarkdownPathImages } from './markdown-images.ts'
+import { createMarkdownImagePreview, createMarkdownPathImages } from './markdown-images.ts'
 import { rewriteLocalMarkdownLinks } from './markdown-navigation.ts'
 import { languageForPath } from './lang.ts'
 import { cmSurfaceTheme, CmThemeCompartment } from './cm-themes.ts'
@@ -1056,6 +1056,12 @@ export function TextEditor(props: FileViewerProps & TextEditorSelectionProps) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [scope.sessionId, scope.cwd, path],
   )
+  const fileImages = useMemo(
+    () => markdown ? createMarkdownImagePreview() : undefined,
+    // t() reads the active locale from the locale services.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [markdown, localeSig],
+  )
   const codeLabels = {
     copyLabel: t('copy'),
     copiedLabel: t('copied'),
@@ -1281,7 +1287,7 @@ export function TextEditor(props: FileViewerProps & TextEditorSelectionProps) {
           {/* The host delegate makes the preview's local markdown links
               clickable at all (without it the renderer degrades them to plain
               text) and routes them through this surface's own open path. */}
-          <MarkdownDelegateProvider openFile={openSurfaceFile}>
+          <MarkdownDelegateProvider openFile={openSurfaceFile} fileImages={fileImages}>
             {htmlInfo !== null
               ? <MarkdownDocument info={htmlInfo} media={htmlMedia} codeLabels={codeLabels} />
               : hasMermaid
